@@ -1,0 +1,15 @@
+{
+  "display_name": "TT 专属轻量性能助手 (TT Perf Booster)",
+  "loading_order": 99,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Custom TT Optimizer",
+  "version": "1.0.0",
+  "homePage": "https://github.com/your-username/tt-perf-booster",
+  "auto_update": false,
+  "hooks": {
+    "chatSurface": "registerChatSurface"
+  }
+}
