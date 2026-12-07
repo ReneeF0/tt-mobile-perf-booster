@@ -6,7 +6,6 @@ const DEFAULT_SETTINGS = {
     drawerInstantScroll: true,
     collapseOldIframes: true,
     keepRecentCharCount: 1,
-    pauseMediaInBackground: true,
     keepLastSwipeOnClean: true,
     auditGlobalRegex: true,
     auditPresetRegex: true,
@@ -413,17 +412,6 @@ function onGenerationEnd() {
     scheduleScan(750);
 }
 
-function onVisibilityChange() {
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.pauseMediaInBackground) return;
-    if (document.hidden) {
-        document.querySelectorAll('video, audio').forEach((media) => {
-            try {
-                if (!media.paused) media.pause();
-            } catch (_) {}
-        });
-    }
-}
 
 // ----------------------------------------------------------------------------
 // 模块 C：双向正则体检（含“多选一”同类美化自动过滤 + 手动永久忽略）
@@ -918,14 +906,14 @@ async function cleanHiddenSwipes(btnEl) {
         if (pendingSwipeTimer) clearTimeout(pendingSwipeTimer);
         pendingSwipeTimer = setTimeout(() => {
             pendingSwipeConfirm = false;
-            if (btnEl) btnEl.textContent = '🧹 清理隐藏 Swipe 分支';
+            if (btnEl) btnEl.textContent = '清理隐藏分支';
         }, 5000);
         return;
     }
 
     pendingSwipeConfirm = false;
     if (pendingSwipeTimer) clearTimeout(pendingSwipeTimer);
-    if (btnEl) btnEl.textContent = '🧹 清理隐藏 Swipe 分支';
+    if (btnEl) btnEl.textContent = '清理隐藏分支';
 
     for (let i = 0; i < endIndex; i++) {
         const msg = ctx.chat[i];
@@ -962,74 +950,64 @@ function buildSettingsPanel() {
 
     const cfg = getSettings();
     const env = detectEnv();
-    const hostLabel = env.isTauri
-        ? (env.isBoundedSurface ? 'TauriTavern (有界虚拟化)' : 'TauriTavern (标准模式)')
-        : '非 TauriTavern 环境';
-    const osLabel = env.isIOS ? 'iOS WKWebView' : (env.isAndroid ? 'Android' : 'Desktop/Web');
+    const hostLabel = env.isTauri ? 'TauriTavern' : 'Web';
+    const osLabel = env.isIOS ? 'iOS' : (env.isAndroid ? 'Android' : 'Desktop');
+
+    const toggleRow = (id, label, checked) => `
+        <label class="tt-pb-item">
+            <span class="tt-pb-item-label">${label}</span>
+            <span class="tt-pb-switch">
+                <input id="${id}" type="checkbox" ${checked ? 'checked' : ''} />
+                <span class="tt-pb-slider"></span>
+            </span>
+        </label>`;
 
     const html = `
 <div id="${PANEL_ID}" class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-        <b>🪶 TT 专属轻量性能助手 v1.1</b>
+        <b>TT 性能助手</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
         <div class="tt-pb-settings-group">
-            <div class="tt-pb-env-badge">
-                <span>运行环境：<b>${hostLabel}</b> ｜ <b>${osLabel}</b></span>
-                <span style="opacity:0.85;">✨ 零美化主题篡改 · 零键盘干预 · 零滚动回流</span>
+            <div class="tt-pb-env-bar">
+                <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
+                <span class="tt-pb-env-tag">v1.2</span>
             </div>
 
-            <label class="checkbox_label">
-                <input id="tt_pb_enabled" type="checkbox" ${cfg.enabled ? 'checked' : ''} />
-                <span>启用 TT 轻量助手总开关</span>
-            </label>
-
-            <label class="checkbox_label">
-                <input id="tt_pb_drawer_fast" type="checkbox" ${cfg.drawerInstantScroll ? 'checked' : ''} />
-                <span>⚡ 全顶栏抽屉首滑秒响（消除打开抽屉第一下滑动的卡顿延迟）</span>
-            </label>
-            <div class="tt-pb-hint">覆盖预设/API/A格式化/世界书/美化/背景/拓展/人设/角色库，不改动任何主题样式与字体。</div>
-
-            <label class="checkbox_label">
-                <input id="tt_pb_collapse_iframes" type="checkbox" ${cfg.collapseOldIframes ? 'checked' : ''} />
-                <span>自动无损收起旧角色楼层内嵌网页 (iframe)</span>
-            </label>
-            <div class="tt-pb-hint">仅收起旧楼 iframe 省 iOS 内存与主线程，绝不触碰纯 HTML 状态栏和美化主题样式。</div>
-
-            <div class="tt-pb-row">
-                <label for="tt_pb_keep_recent_char">保留最新完整「角色楼层(A)」数：</label>
-                <input id="tt_pb_keep_recent_char" class="text_pole" type="number" min="0" max="20" style="width:72px;" value="${cfg.keepRecentCharCount}" />
+            <div class="tt-pb-card">
+                <div class="tt-pb-card-title">核心优化</div>
+                ${toggleRow('tt_pb_enabled', '总开关', cfg.enabled)}
+                ${toggleRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
+                ${toggleRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
+                <div class="tt-pb-item">
+                    <label class="tt-pb-item-label" for="tt_pb_keep_recent_char">保留最新角色楼层</label>
+                    <input id="tt_pb_keep_recent_char" class="tt-pb-num-input" type="number" min="0" max="20" value="${cfg.keepRecentCharCount}" />
+                </div>
             </div>
 
-            <label class="checkbox_label">
-                <input id="tt_pb_bg_media" type="checkbox" ${cfg.pauseMediaInBackground ? 'checked' : ''} />
-                <span>切后台自动暂停页面音视频（防后台耗电）</span>
-            </label>
-
-            <hr />
-
-            <div class="tt-pb-scope-bar">
-                <span><b>正则体检范围：</b></span>
-                <label class="checkbox_label"><input id="tt_pb_audit_global" type="checkbox" ${cfg.auditGlobalRegex ? 'checked' : ''} /><span>全局</span></label>
-                <label class="checkbox_label"><input id="tt_pb_audit_preset" type="checkbox" ${cfg.auditPresetRegex ? 'checked' : ''} /><span>预设</span></label>
-                <label class="checkbox_label"><input id="tt_pb_audit_scoped" type="checkbox" ${cfg.auditScopedRegex ? 'checked' : ''} /><span>局部</span></label>
+            <div class="tt-pb-card">
+                <div class="tt-pb-card-title">正则与分支</div>
+                <div class="tt-pb-scope-row">
+                    <span class="tt-pb-item-label">体检范围</span>
+                    <div class="tt-pb-scope-pills">
+                        <label class="tt-pb-pill"><input id="tt_pb_audit_global" type="checkbox" ${cfg.auditGlobalRegex ? 'checked' : ''} /><span>全局</span></label>
+                        <label class="tt-pb-pill"><input id="tt_pb_audit_preset" type="checkbox" ${cfg.auditPresetRegex ? 'checked' : ''} /><span>预设</span></label>
+                        <label class="tt-pb-pill"><input id="tt_pb_audit_scoped" type="checkbox" ${cfg.auditScopedRegex ? 'checked' : ''} /><span>局部</span></label>
+                    </div>
+                </div>
+                ${toggleRow('tt_pb_keep_last_swipe', '清理时保留最新楼分支', cfg.keepLastSwipeOnClean)}
             </div>
 
-            <div id="tt_pb_stats_box" class="tt-pb-stats-card">平时零后台开销，点击下方「🔄 刷新诊断」按需查看 DOM 体检。</div>
+            <div id="tt_pb_stats_box" class="tt-pb-stats-card">点击「刷新诊断」查看当前 DOM 状态</div>
             <div id="tt_pb_regex_audit_box" class="tt-pb-regex-audit-box"></div>
 
-            <label class="checkbox_label">
-                <input id="tt_pb_keep_last_swipe" type="checkbox" ${cfg.keepLastSwipeOnClean ? 'checked' : ''} />
-                <span>清理 Swipe 时保留最新 1 楼的分支</span>
-            </label>
-
             <div class="tt-pb-btn-grid">
-                <button id="tt_pb_btn_refresh" type="button" class="tt-pb-action-btn">🔄 刷新诊断</button>
-                <button id="tt_pb_btn_regex_audit" type="button" class="tt-pb-action-btn">🔎 双向体检正则</button>
-                <button id="tt_pb_btn_rescan" type="button" class="tt-pb-action-btn">⚡ 收起旧楼 iframe</button>
-                <button id="tt_pb_btn_expand_all" type="button" class="tt-pb-action-btn">📂 全部展开</button>
-                <button id="tt_pb_btn_clean_swipes" type="button" class="tt-pb-action-btn tt-pb-span-2">🧹 清理隐藏 Swipe 分支</button>
+                <button id="tt_pb_btn_refresh" type="button" class="tt-pb-action-btn">刷新诊断</button>
+                <button id="tt_pb_btn_regex_audit" type="button" class="tt-pb-action-btn">体检正则</button>
+                <button id="tt_pb_btn_rescan" type="button" class="tt-pb-action-btn">收起旧楼</button>
+                <button id="tt_pb_btn_expand_all" type="button" class="tt-pb-action-btn">全部展开</button>
+                <button id="tt_pb_btn_clean_swipes" type="button" class="tt-pb-action-btn tt-pb-span-2">清理隐藏分支</button>
             </div>
         </div>
     </div>
@@ -1066,7 +1044,6 @@ function buildSettingsPanel() {
     bindCheckbox('tt_pb_enabled', 'enabled', () => { applyBodyClasses(); scheduleScan(50); });
     bindCheckbox('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
     bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => scheduleScan(50));
-    bindCheckbox('tt_pb_bg_media', 'pauseMediaInBackground');
     bindCheckbox('tt_pb_keep_last_swipe', 'keepLastSwipeOnClean');
     bindCheckbox('tt_pb_audit_global', 'auditGlobalRegex');
     bindCheckbox('tt_pb_audit_preset', 'auditPresetRegex');
@@ -1148,13 +1125,12 @@ async function init() {
         }
     }
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
 
     if (!env.isBoundedSurface) {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.1.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.2.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

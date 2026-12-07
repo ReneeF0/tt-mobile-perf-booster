@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TT Perf Booster v1.1.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
+   TT Perf Booster v1.2.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
@@ -118,50 +118,195 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
     white-space: nowrap;
 }
 
-/* 4. 设置面板内部样式（完全隔离，不干扰任何外部样式） */
+
+/* 极简高级感设置面板样式（纯轻量 CSS，零毛玻璃/零重阴影/零动画开销） */
 .tt-pb-settings-group {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 6px 2px;
+    gap: 10px;
+    padding: 8px 2px 4px 2px;
+    font-size: 0.92em;
 }
 
-.tt-pb-env-badge {
+.tt-pb-env-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 11px;
+    border-radius: 9px;
+    background: rgba(128, 128, 128, 0.08);
+    border: 1px solid rgba(150, 150, 150, 0.22);
+    font-size: 0.84em;
+    letter-spacing: 0.02em;
+}
+
+.tt-pb-env-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #22c55e;
+    margin-right: 6px;
+    vertical-align: middle;
+}
+
+.tt-pb-env-tag {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.14);
+    font-size: 0.9em;
+    opacity: 0.88;
+}
+
+.tt-pb-card {
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    padding: 6px 8px;
-    border-radius: 6px;
-    background: rgba(64, 158, 255, 0.14);
-    border: 1px solid rgba(64, 158, 255, 0.35);
-    font-size: 0.82em;
-    line-height: 1.45;
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.06);
+    border: 1px solid rgba(150, 150, 150, 0.2);
+    overflow: hidden;
 }
 
-.tt-pb-row {
+.tt-pb-card-title {
+    padding: 6px 11px 4px 11px;
+    font-size: 0.78em;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    opacity: 0.62;
+    text-transform: uppercase;
+}
+
+.tt-pb-item {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    padding: 8px 11px;
+    border-top: 1px solid rgba(150, 150, 150, 0.12);
+    cursor: pointer;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
 }
 
-.tt-pb-scope-bar {
-    display: flex;
-    flex-wrap: wrap;
+.tt-pb-item:first-child,
+.tt-pb-card-title + .tt-pb-item {
+    border-top: none;
+}
+
+.tt-pb-item-label {
+    font-size: 0.92em;
+    line-height: 1.3;
+    flex: 1;
+    min-width: 0;
+}
+
+/* 极简纯 CSS 开关胶囊 */
+.tt-pb-switch {
+    position: relative;
+    display: inline-flex;
     align-items: center;
-    gap: 10px;
-    padding: 4px 6px;
-    border-radius: 6px;
-    background: rgba(128, 128, 128, 0.1);
-    font-size: 0.86em;
+    flex-shrink: 0;
+    width: 36px;
+    height: 20px;
+}
+
+.tt-pb-switch input {
+    position: absolute;
+    opacity: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    cursor: pointer;
+    z-index: 2;
+}
+
+.tt-pb-slider {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: rgba(150, 150, 150, 0.32);
+    border: 1px solid rgba(150, 150, 150, 0.28);
+    box-sizing: border-box;
+    pointer-events: none;
+}
+
+.tt-pb-slider::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #ffffff;
+}
+
+.tt-pb-switch input:checked + .tt-pb-slider {
+    background: rgba(59, 130, 246, 0.85);
+    border-color: rgba(59, 130, 246, 0.9);
+}
+
+.tt-pb-switch input:checked + .tt-pb-slider::after {
+    left: 18px;
+}
+
+.tt-pb-num-input {
+    width: 64px !important;
+    min-width: 64px !important;
+    height: 26px !important;
+    padding: 2px 6px !important;
+    margin: 0 !important;
+    text-align: center;
+    border-radius: 6px !important;
+    border: 1px solid rgba(150, 150, 150, 0.32) !important;
+    background: rgba(128, 128, 128, 0.1) !important;
+    color: inherit !important;
+    font-size: 0.88em !important;
+    box-sizing: border-box !important;
+}
+
+.tt-pb-scope-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
+    border-top: 1px solid rgba(150, 150, 150, 0.12);
+}
+
+.tt-pb-scope-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.tt-pb-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(150, 150, 150, 0.3);
+    background: rgba(128, 128, 128, 0.08);
+    font-size: 0.84em;
+    cursor: pointer;
+    user-select: none;
+}
+
+.tt-pb-pill input {
+    margin: 0 !important;
+    width: 13px;
+    height: 13px;
 }
 
 .tt-pb-stats-card {
-    padding: 9px 10px;
-    border-radius: 8px;
-    background: rgba(0, 0, 0, 0.14);
-    border: 1px solid rgba(160, 160, 160, 0.28);
-    font-size: 0.85em;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.07);
+    border: 1px solid rgba(150, 150, 150, 0.2);
+    font-size: 0.84em;
     line-height: 1.6;
     word-break: break-word;
 }
@@ -169,7 +314,7 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
 .tt-pb-section-title {
     margin-top: 6px;
     padding-top: 5px;
-    border-top: 1px dashed rgba(160, 160, 160, 0.3);
+    border-top: 1px dashed rgba(160, 160, 160, 0.28);
     font-weight: 600;
 }
 
@@ -177,7 +322,7 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
     margin: 4px 0 0 0;
     padding-left: 16px;
     font-size: 0.92em;
-    opacity: 0.95;
+    opacity: 0.92;
 }
 
 .tt-pb-top-list li {
@@ -187,8 +332,7 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
 .tt-pb-btn-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    margin-top: 4px;
+    gap: 7px;
 }
 
 .tt-pb-action-btn {
@@ -201,13 +345,14 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
     height: auto !important;
     min-height: 34px !important;
     aspect-ratio: auto !important;
-    padding: 6px 8px !important;
+    padding: 6px 10px !important;
     margin: 0 !important;
-    border-radius: 7px !important;
-    border: 1px solid rgba(160, 160, 160, 0.45) !important;
-    background: rgba(128, 128, 128, 0.14) !important;
+    border-radius: 8px !important;
+    border: 1px solid rgba(150, 150, 150, 0.3) !important;
+    background: rgba(128, 128, 128, 0.1) !important;
     color: inherit !important;
     font-size: 0.86em !important;
+    font-weight: 500 !important;
     line-height: 1.25 !important;
     white-space: nowrap !important;
     writing-mode: horizontal-tb !important;
@@ -218,7 +363,7 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
 }
 
 .tt-pb-action-btn:active {
-    opacity: 0.72;
+    opacity: 0.68;
 }
 
 .tt-pb-action-btn.tt-pb-span-2 {
@@ -229,10 +374,10 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
     display: none;
     flex-direction: column;
     gap: 7px;
-    padding: 9px 10px;
-    border-radius: 8px;
-    background: rgba(0, 0, 0, 0.14);
-    border: 1px solid rgba(160, 160, 160, 0.3);
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.07);
+    border: 1px solid rgba(150, 150, 150, 0.24);
     font-size: 0.84em;
     line-height: 1.5;
 }
@@ -254,9 +399,9 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
     display: flex;
     align-items: flex-start;
     gap: 7px;
-    padding: 5px 6px;
-    border-radius: 6px;
-    background: rgba(128, 128, 128, 0.1);
+    padding: 5px 7px;
+    border-radius: 7px;
+    background: rgba(128, 128, 128, 0.09);
 }
 
 .tt-pb-regex-meta {
@@ -269,7 +414,7 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
 .tt-pb-regex-pattern {
     font-family: monospace;
     font-size: 0.88em;
-    opacity: 0.72;
+    opacity: 0.68;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -278,8 +423,8 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
 .tt-pb-regex-ignore-btn {
     flex-shrink: 0;
     padding: 2px 7px;
-    border-radius: 4px;
-    border: 1px solid rgba(160, 160, 160, 0.45);
+    border-radius: 5px;
+    border: 1px solid rgba(150, 150, 150, 0.35);
     background: transparent;
     color: inherit;
     font-size: 0.82em;
@@ -294,7 +439,6 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
 
 .tt-pb-hint {
     font-size: 0.82em;
-    opacity: 0.78;
-    margin-top: -2px;
-    line-height: 1.45;
+    opacity: 0.72;
+    line-height: 1.4;
 }
