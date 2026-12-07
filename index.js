@@ -5,6 +5,7 @@ const DEFAULT_SETTINGS = {
     enabled: true,
     drawerInstantScroll: true,
     collapseOldIframes: true,
+    collapseOldHtml: true,
     keepRecentCharCount: 1,
     keepLastSwipeOnClean: true,
     auditGlobalRegex: true,
@@ -88,11 +89,23 @@ function applyBodyClasses() {
 
 
 // ----------------------------------------------------------------------------
-// 模块 A：极轻量 O(1) 旧角色楼层 iframe 无损收起（零同步回流、零主题干预）
+// 模块 A：极轻量旧角色楼层无损收起（iframe 零高度 + 纯 HTML 浅层识别秒开，零同步回流）
 // ----------------------------------------------------------------------------
 function removeRecollapseBars(scope = document) {
     if (!scope || typeof scope.querySelectorAll !== 'function') return;
     scope.querySelectorAll('.tt-pb-recollapse-bar').forEach((bar) => bar.remove());
+}
+
+function isThirdPartyPlaceholder(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    const id = (el.id || '').toLowerCase();
+    return cls.includes('cocktail')
+        || cls.includes('baibai')
+        || cls.includes('st-mate')
+        || cls.includes('placeholder')
+        || id.includes('cocktail')
+        || id.includes('baibai');
 }
 
 function wakeUpIframeOnExpand(iframe) {
@@ -102,7 +115,6 @@ function wakeUpIframeOnExpand(iframe) {
             iframe.contentWindow.dispatchEvent(new Event('resize'));
         }
     } catch (_) {}
-    // 异步轻检查高度，绝不在滚动挂载期间同步触发回流
     setTimeout(() => {
         if (!iframe.isConnected || iframe.classList.contains('tt-pb-iframe-collapsed')) return;
         try {
@@ -133,7 +145,8 @@ function reloadIframe(iframe) {
     setTimeout(() => wakeUpIframeOnExpand(iframe), 160);
 }
 
-function createRecollapseBar(iframe) {
+function createRecollapseBar(el, mode = 'iframe') {
+    const isIframe = mode === 'iframe';
     const bar = document.createElement('div');
     bar.className = 'tt-pb-recollapse-bar';
     bar.setAttribute('role', 'button');
@@ -141,20 +154,23 @@ function createRecollapseBar(iframe) {
 
     const label = document.createElement('span');
     label.className = 'tt-pb-collapsed-label';
-    label.textContent = '▲ 旧楼内嵌网页 (iframe) 已展开';
+    label.textContent = isIframe ? '▲ 旧楼内嵌网页 (iframe) 已展开' : '▲ 旧楼状态栏已展开（点击收起）';
 
     const actions = document.createElement('div');
     actions.className = 'tt-pb-recollapse-actions';
 
-    const reloadBtn = document.createElement('button');
-    reloadBtn.type = 'button';
-    reloadBtn.className = 'tt-pb-recollapse-btn';
-    reloadBtn.textContent = '🔄 重载';
-    reloadBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        reloadIframe(iframe);
-    });
+    if (isIframe) {
+        const reloadBtn = document.createElement('button');
+        reloadBtn.type = 'button';
+        reloadBtn.className = 'tt-pb-recollapse-btn';
+        reloadBtn.textContent = '🔄 重载';
+        reloadBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            reloadIframe(el);
+        });
+        actions.appendChild(reloadBtn);
+    }
 
     const collapseBtn = document.createElement('button');
     collapseBtn.type = 'button';
@@ -164,21 +180,21 @@ function createRecollapseBar(iframe) {
     const collapseBack = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        delete iframe.dataset.ttPbExpanded;
+        delete el.dataset.ttPbExpanded;
         bar.remove();
-        collapseIframeElement(iframe);
+        collapseTargetElement(el, mode);
     };
     collapseBtn.addEventListener('click', collapseBack);
     bar.addEventListener('click', collapseBack);
 
-    actions.appendChild(reloadBtn);
     actions.appendChild(collapseBtn);
     bar.appendChild(label);
     bar.appendChild(actions);
     return bar;
 }
 
-function createPlaceholder(iframe) {
+function createPlaceholder(el, mode = 'iframe') {
+    const isIframe = mode === 'iframe';
     const box = document.createElement('div');
     box.className = 'tt-pb-collapsed-box';
     box.setAttribute('role', 'button');
@@ -186,7 +202,9 @@ function createPlaceholder(iframe) {
 
     const label = document.createElement('span');
     label.className = 'tt-pb-collapsed-label';
-    label.textContent = '⚡ 已收起旧楼内嵌网页 (iframe，点击展开)';
+    label.textContent = isIframe
+        ? '⚡ 已收起旧楼内嵌网页 (iframe，点击展开)'
+        : '⚡ 已无损隐藏旧楼状态栏（点击秒开）';
 
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -199,42 +217,54 @@ function createPlaceholder(iframe) {
     const expand = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        iframe.dataset.ttPbExpanded = '1';
+        el.dataset.ttPbExpanded = '1';
         restorePlaceholder(box, true);
     };
     box.addEventListener('click', expand);
 
-    storedIframes.set(box, iframe);
+    storedIframes.set(box, { el, mode });
     return box;
 }
 
-function collapseIframeElement(iframe) {
-    if (!iframe || !iframe.isConnected || !iframe.parentNode) return;
-    if (iframe.dataset.ttPbHidden === '1' || iframe.dataset.ttPbExpanded === '1') return;
+function collapseTargetElement(el, mode = 'iframe') {
+    if (!el || !el.isConnected || !el.parentNode) return;
+    if (el.dataset.ttPbHidden === '1' || el.dataset.ttPbExpanded === '1') return;
 
-    // 关键性能优化：绝不调用 getBoundingClientRect()，避免在虚拟滚动挂载时触发同步回流！
-    const placeholder = createPlaceholder(iframe);
-    iframe.classList.add('tt-pb-iframe-collapsed');
-    iframe.dataset.ttPbHidden = '1';
-    iframe.parentNode.insertBefore(placeholder, iframe);
+    // 关键性能优化：绝不调用 getBoundingClientRect() 或全子树节点统计，零同步回流
+    const placeholder = createPlaceholder(el, mode);
+    if (mode === 'iframe') {
+        el.classList.add('tt-pb-iframe-collapsed');
+    } else {
+        el.classList.add('tt-pb-html-collapsed');
+    }
+    el.dataset.ttPbHidden = '1';
+    el.parentNode.insertBefore(placeholder, el);
 }
 
 function restorePlaceholder(placeholder, addRecollapseBar = false) {
-    const iframe = storedIframes.get(placeholder);
-    if (!iframe) return;
+    const entry = storedIframes.get(placeholder);
+    if (!entry || !entry.el) return;
 
-    iframe.classList.remove('tt-pb-iframe-collapsed');
-    delete iframe.dataset.ttPbHidden;
-    if (placeholder.parentNode) placeholder.remove();
-    storedIframes.delete(placeholder);
-    wakeUpIframeOnExpand(iframe);
+    const { el, mode } = entry;
+    if (mode === 'iframe') {
+        el.classList.remove('tt-pb-iframe-collapsed');
+        delete el.dataset.ttPbHidden;
+        if (placeholder.parentNode) placeholder.remove();
+        storedIframes.delete(placeholder);
+        wakeUpIframeOnExpand(el);
+    } else {
+        el.classList.remove('tt-pb-html-collapsed');
+        delete el.dataset.ttPbHidden;
+        if (placeholder.parentNode) placeholder.remove();
+        storedIframes.delete(placeholder);
+    }
 
-    if (addRecollapseBar && iframe.parentNode) {
-        if (iframe.previousElementSibling?.classList.contains('tt-pb-recollapse-bar')) {
-            iframe.previousElementSibling.remove();
+    if (addRecollapseBar && el.parentNode) {
+        if (el.previousElementSibling?.classList.contains('tt-pb-recollapse-bar')) {
+            el.previousElementSibling.remove();
         }
-        const bar = createRecollapseBar(iframe);
-        iframe.parentNode.insertBefore(bar, iframe);
+        const bar = createRecollapseBar(el, mode);
+        el.parentNode.insertBefore(bar, el);
     }
 }
 
@@ -243,10 +273,75 @@ function restoreAllCollapsed(scope = document) {
     removeRecollapseBars(scope);
     const placeholders = scope.querySelectorAll('.tt-pb-collapsed-box');
     placeholders.forEach((ph) => restorePlaceholder(ph, false));
+    scope.querySelectorAll('.tt-pb-html-collapsed').forEach((el) => {
+        el.classList.remove('tt-pb-html-collapsed');
+        delete el.dataset.ttPbHidden;
+    });
     scope.querySelectorAll('.tt-pb-iframe-collapsed').forEach((el) => {
         el.classList.remove('tt-pb-iframe-collapsed');
         delete el.dataset.ttPbHidden;
     });
+}
+
+// 极速浅层特征判断：仅识别明确的状态栏/重型纯 HTML 块，不做全子树计数，绝不误伤普通正文段落
+function isLightweightStatusBlock(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.classList.contains('tt-pb-collapsed-box') || el.classList.contains('tt-pb-recollapse-bar')) return false;
+    if (isThirdPartyPlaceholder(el)) return false;
+    if (el.dataset && (el.dataset.ttPbExpanded === '1' || el.dataset.ttPbHidden === '1')) return false;
+
+    const tag = el.tagName;
+    if (tag === 'P' || tag === 'SPAN' || tag === 'BR' || tag === 'HR' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'IFRAME') {
+        return false;
+    }
+    // 如果内部包含 iframe，交给 iframe 折叠路径处理，避免双重包裹
+    if (el.querySelector && el.querySelector('iframe')) return false;
+
+    if (tag === 'DETAILS' || tag === 'TABLE') return true;
+    if (tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' || tag === 'MAIN' || tag === 'ASIDE' || tag === 'FORM') {
+        if (el.querySelector('style, table, svg, details')) return true;
+        // 直接子元素较多且不含正文段落，通常为网格/卡片型纯 HTML 状态栏
+        if (el.children.length >= 6 && !el.querySelector('p')) return true;
+    }
+    return false;
+}
+
+function collapseContainerBlocks(contentEl, cfg) {
+    if (!contentEl) return;
+
+    if (cfg.collapseOldIframes) {
+        const iframes = contentEl.querySelectorAll('iframe');
+        for (const iframe of iframes) {
+            collapseTargetElement(iframe, 'iframe');
+        }
+    }
+
+    if (cfg.collapseOldHtml) {
+        const children = Array.from(contentEl.children);
+        for (const child of children) {
+            if (!child.isConnected) continue;
+            if (child.classList.contains('tt-pb-collapsed-box') || child.classList.contains('tt-pb-recollapse-bar')) continue;
+            if (isThirdPartyPlaceholder(child)) continue;
+
+            // 若外层容器同时包了正文 <p> 和状态栏子块，只折叠非 <p> 的状态栏子块
+            if ((child.tagName === 'DIV' || child.tagName === 'SECTION') && child.children.length >= 2 && child.querySelector('p')) {
+                const subChildren = Array.from(child.children);
+                let foldedChild = false;
+                for (const sub of subChildren) {
+                    if (!sub.isConnected || sub.tagName === 'P') continue;
+                    if (isLightweightStatusBlock(sub)) {
+                        collapseTargetElement(sub, 'html');
+                        foldedChild = true;
+                    }
+                }
+                if (foldedChild) continue;
+            }
+
+            if (isLightweightStatusBlock(child)) {
+                collapseTargetElement(child, 'html');
+            }
+        }
+    }
 }
 
 // 计算需要保留完整渲染的最新 N 个角色楼层 (A) 的 mesid 集合
@@ -284,14 +379,10 @@ function getProtectedCharMesIds(keepCharCount) {
 }
 
 // 极速单消息处理：专供 TauriTavern Bounded ChatSurface didCommitContent 调用
-function processSingleMessageIframes(contentEl, mesid) {
+function processSingleMessageBlocks(contentEl, mesid) {
     const cfg = getSettings();
-    if (!cfg.enabled || !cfg.collapseOldIframes || !contentEl) return;
+    if (!cfg.enabled || (!cfg.collapseOldIframes && !cfg.collapseOldHtml) || !contentEl) return;
     if (isGenerating) return;
-
-    // 99% 无 iframe 消息直接 O(1) 快速退出，零性能损耗
-    const iframes = contentEl.querySelectorAll('iframe');
-    if (iframes.length === 0) return;
 
     const keepCharCount = Math.max(0, Number(cfg.keepRecentCharCount) || 0);
     const protectedIds = getProtectedCharMesIds(keepCharCount);
@@ -302,24 +393,19 @@ function processSingleMessageIframes(contentEl, mesid) {
         return;
     }
 
-    for (const iframe of iframes) {
-        collapseIframeElement(iframe);
-    }
+    collapseContainerBlocks(contentEl, cfg);
 }
 
-function scanOldMessagesIframes() {
+function scanOldMessages() {
     const cfg = getSettings();
     const chatEl = document.getElementById('chat');
     if (!chatEl) return;
 
-    if (!cfg.enabled || !cfg.collapseOldIframes) {
+    if (!cfg.enabled || (!cfg.collapseOldIframes && !cfg.collapseOldHtml)) {
         restoreAllCollapsed(chatEl);
         return;
     }
     if (isGenerating) return;
-
-    // 整页无 iframe 时直接跳过，避免无谓遍历
-    if (!chatEl.querySelector('iframe')) return;
 
     const keepCharCount = Math.max(0, Number(cfg.keepRecentCharCount) || 0);
     const protectedIds = getProtectedCharMesIds(keepCharCount);
@@ -328,8 +414,6 @@ function scanOldMessagesIframes() {
     for (const mes of messages) {
         const textContainer = mes.querySelector('.mes_text');
         if (!textContainer) continue;
-        const iframes = textContainer.querySelectorAll('iframe');
-        if (iframes.length === 0) continue;
 
         const isUser = mes.getAttribute('is_user') === 'true';
         const mesid = parseInt(mes.getAttribute('mesid'), 10);
@@ -338,9 +422,7 @@ function scanOldMessagesIframes() {
         if (isProtected) {
             restoreAllCollapsed(textContainer);
         } else {
-            for (const iframe of iframes) {
-                collapseIframeElement(iframe);
-            }
+            collapseContainerBlocks(textContainer, cfg);
         }
     }
 }
@@ -350,7 +432,7 @@ function scheduleScan(delay = 300) {
     if (scanTimer) clearTimeout(scanTimer);
     scanTimer = setTimeout(() => {
         scanTimer = null;
-        scanOldMessagesIframes();
+        scanOldMessages();
     }, delay);
 }
 
@@ -366,11 +448,11 @@ export async function registerChatSurface() {
         }
         chatSurfaceRegistered = true;
         api.registerParticipant({
-            id: `${MODULE_NAME}/iframe-folder`,
+            id: `${MODULE_NAME}/block-folder`,
             protocolVersion: api.protocolVersion,
             didCommitContent({ content, mesid }) {
                 try {
-                    processSingleMessageIframes(content, Number(mesid));
+                    processSingleMessageBlocks(content, Number(mesid));
                 } catch (err) {
                     console.warn('[TT-Perf-Booster] didCommitContent warning:', err);
                 }
@@ -388,7 +470,7 @@ export async function registerChatSurface() {
 }
 
 // ----------------------------------------------------------------------------
-// 模块 B：生成态防误折保护 & 切后台暂停音视频（零 CSS 干扰）
+// 模块 B：生成态防误折保护（仅延迟旧楼收起，零 CSS 干扰）
 // ----------------------------------------------------------------------------
 function resetGenerationState() {
     isGenerating = false;
@@ -774,6 +856,181 @@ function applyRegexToggle(selector, sourceList, targetDisabled) {
     runRegexAudit();
 }
 
+
+function parseStRegexExact(findRegexStr, ctx) {
+    if (!findRegexStr || typeof findRegexStr !== 'string') return null;
+    let raw = findRegexStr;
+    if (ctx && typeof ctx.substituteParams === 'function') {
+        try {
+            raw = ctx.substituteParams(raw);
+        } catch (_) {}
+    }
+    const match = raw.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+    try {
+        if (match) {
+            const flags = match[2].replace(/y/g, '');
+            return new RegExp(match[1], flags);
+        }
+        return new RegExp(raw, 'g');
+    } catch (_) {
+        return null;
+    }
+}
+
+function runRegexBenchmark() {
+    const ctx = getContextSafe();
+    const cfg = getSettings();
+    const box = document.getElementById('tt_pb_regex_audit_box');
+    if (!ctx || !box) return;
+
+    if (!cfg.auditGlobalRegex && !cfg.auditPresetRegex && !cfg.auditScopedRegex) {
+        box.classList.add('open');
+        box.innerHTML = '<div>请先在上方勾选至少一个正则范围（全局 / 预设 / 局部）。</div>';
+        return;
+    }
+
+    const chatArr = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const sampleTexts = [];
+    // 取最近 40 楼作为测速样本，总字符上限约 100KB，避免极端回溯卡死手机
+    let totalChars = 0;
+    for (let i = chatArr.length - 1; i >= 0 && sampleTexts.length < 40 && totalChars < 100000; i--) {
+        const msg = chatArr[i];
+        if (!msg || typeof msg.mes !== 'string' || !msg.mes) continue;
+        sampleTexts.push(msg.mes);
+        totalChars += msg.mes.length;
+    }
+
+    if (sampleTexts.length === 0) {
+        box.classList.add('open');
+        box.innerHTML = '<div>当前未打开聊天记录或聊天为空，请先进入一个聊天再测速。</div>';
+        return;
+    }
+
+    const allScripts = collectScopedRegexScripts(ctx, cfg);
+    const enabledScripts = allScripts.filter((item) => item.script && !item.script.disabled);
+
+    box.classList.add('open');
+    if (enabledScripts.length === 0) {
+        box.innerHTML = '<div>所选范围内当前没有已开启的正则。</div>';
+        return;
+    }
+
+    const results = [];
+    let grandTotalMs = 0;
+
+    for (const item of enabledScripts) {
+        const s = item.script;
+        const re = parseStRegexExact(s.findRegex, ctx);
+        if (!re) continue;
+
+        let elapsed = 0;
+        let hitFloors = 0;
+        let aborted = false;
+
+        for (let i = 0; i < sampleTexts.length; i++) {
+            const text = sampleTexts[i];
+            const t0 = performance.now();
+            try {
+                if (re.global) re.lastIndex = 0;
+                let matched = false;
+                text.replace(re, () => {
+                    matched = true;
+                    return '';
+                });
+                if (matched) hitFloors++;
+            } catch (_) {}
+            elapsed += (performance.now() - t0);
+            // 单条正则累计超 50ms 提前熔断，防止灾难性回溯锁死页面
+            if (elapsed >= 50) {
+                aborted = true;
+                break;
+            }
+        }
+
+        grandTotalMs += elapsed;
+        results.push({
+            id: s.id,
+            name: s.scriptName || '(未命名正则)',
+            scope: item.scope,
+            pattern: s.findRegex || '',
+            ms: elapsed,
+            hitFloors,
+            aborted,
+            promptOnly: Boolean(s.promptOnly && !s.markdownOnly),
+        });
+    }
+
+    results.sort((a, b) => b.ms - a.ms);
+    const topSlow = results.slice(0, 15);
+    lastAuditUnmatchedEnabled = topSlow;
+
+    const scopeNames = [
+        cfg.auditGlobalRegex ? '全局' : null,
+        cfg.auditPresetRegex ? '预设' : null,
+        cfg.auditScopedRegex ? '局部' : null,
+    ].filter(Boolean).join(' + ');
+
+    const rowsHtml = topSlow.map((r, idx) => {
+        const badge = r.aborted || r.ms >= 15 ? '🔴' : (r.ms >= 3 ? '🟡' : '🟢');
+        const msText = r.aborted ? `>${r.ms.toFixed(1)}ms (疑似回溯)` : `${r.ms.toFixed(2)}ms`;
+        const tagText = r.promptOnly ? ' · 仅提示词' : '';
+        return `
+            <label class="tt-pb-regex-item">
+                <input type="checkbox" class="tt-pb-bench-disable-pick" data-idx="${idx}" />
+                <div class="tt-pb-regex-meta">
+                    <div>${badge} <b>${msText}</b> ｜ [${escapeHtml(r.scope)}] ${escapeHtml(r.name)}</div>
+                    <div class="tt-pb-regex-pattern">命中 ${r.hitFloors}/${sampleTexts.length} 楼${tagText} ｜ ${escapeHtml(r.pattern)}</div>
+                </div>
+            </label>
+        `;
+    }).join('');
+
+    box.innerHTML = [
+        `<div>⏱️ 范围：<b>${scopeNames}</b> ｜ 已开 <b>${enabledScripts.length}</b> 条 ｜ 样本 <b>${sampleTexts.length}</b> 楼</div>`,
+        `<div>总耗时：<b>${grandTotalMs.toFixed(2)} ms</b>（按单条耗时从慢到快 Top ${topSlow.length}）</div>`,
+        `<div class="tt-pb-hint">🔴 ≥15ms 明显拖慢 ｜ 🟡 ≥3ms 偏慢 ｜ 🟢 &lt;3ms 轻量（勾选想停用的条目再点关闭）</div>`,
+        `<div class="tt-pb-regex-list">${rowsHtml}</div>`,
+        `<div class="tt-pb-btn-grid">
+            <button id="tt_pb_bench_disable_picked" type="button" class="tt-pb-action-btn">关闭所选正则</button>
+            <button id="tt_pb_bench_close_box" type="button" class="tt-pb-action-btn">收起测速</button>
+        </div>`,
+    ].join('');
+
+    document.getElementById('tt_pb_bench_disable_picked')?.addEventListener('click', () => {
+        const picks = Array.from(document.querySelectorAll('.tt-pb-bench-disable-pick:checked'));
+        if (picks.length === 0) {
+            if (window.toastr) window.toastr.info('请先勾选要关闭的慢正则。');
+            return;
+        }
+        let changedCount = 0;
+        for (const cb of picks) {
+            const idx = parseInt(cb.dataset.idx, 10);
+            const item = topSlow[idx];
+            if (!item || !item.id) continue;
+            const row = document.getElementById(item.id);
+            const toggle = row ? row.querySelector('.disable_regex') : null;
+            if (toggle && !toggle.checked) {
+                toggle.checked = true;
+                toggle.dispatchEvent(new Event('input', { bubbles: true }));
+                toggle.dispatchEvent(new Event('change', { bubbles: true }));
+                changedCount++;
+            }
+        }
+        if (window.toastr) {
+            if (changedCount > 0) {
+                window.toastr.success(`已关闭 ${changedCount} 条慢正则并同步保存！`);
+            } else {
+                window.toastr.info('未找到对应的正则开关（请先点开一次原生正则面板再试）。');
+            }
+        }
+        runRegexBenchmark();
+    });
+
+    document.getElementById('tt_pb_bench_close_box')?.addEventListener('click', () => {
+        box.classList.remove('open');
+    });
+}
+
 // ----------------------------------------------------------------------------
 // 模块 D：按需 DOM 体检 & iOS 友好 Swipe 瘦身（平时 0 后台开销）
 // ----------------------------------------------------------------------------
@@ -826,7 +1083,7 @@ function refreshStatsUI() {
     const chatArr = (ctx && Array.isArray(ctx.chat)) ? ctx.chat : [];
     const domNodes = document.getElementsByTagName('*').length;
     const renderedMes = document.querySelectorAll('#chat .mes').length;
-    const collapsedIframes = document.querySelectorAll('#chat .tt-pb-collapsed-box').length;
+    const collapsedCount = document.querySelectorAll('#chat .tt-pb-collapsed-box').length;
     const activeIframes = document.querySelectorAll('#chat iframe:not(.tt-pb-iframe-collapsed)').length;
 
     let hiddenSwipes = 0;
@@ -872,7 +1129,7 @@ function refreshStatsUI() {
 
     box.innerHTML = [
         `<div>页面总 DOM 节点：<b>${domNodes}</b>${domWarn}</div>`,
-        `<div>已挂载楼层：<b>${renderedMes}</b> 楼 ｜ 活动 iframe：<b>${activeIframes}</b> ｜ 已收起：<b>${collapsedIframes}</b></div>`,
+        `<div>已挂载楼层：<b>${renderedMes}</b> 楼 ｜ 活动 iframe：<b>${activeIframes}</b> ｜ 已收起：<b>${collapsedCount}</b></div>`,
         `<div>载入楼层${windowNote}：<b>${chatArr.length}</b> 楼 ｜ 隐藏 Swipe：<b>${hiddenSwipes}</b> 条</div>`,
         extHtml ? `<div class="tt-pb-section-title">🔌 单个拓展/浮层 DOM 排行 Top 8</div><ul class="tt-pb-top-list">${extHtml}</ul>` : '',
     ].join('');
@@ -972,7 +1229,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.2</span>
+                <span class="tt-pb-env-tag">v1.4</span>
             </div>
 
             <div class="tt-pb-card">
@@ -980,6 +1237,7 @@ function buildSettingsPanel() {
                 ${toggleRow('tt_pb_enabled', '总开关', cfg.enabled)}
                 ${toggleRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
                 ${toggleRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
+                ${toggleRow('tt_pb_collapse_html', '收起旧楼纯 HTML 状态栏', cfg.collapseOldHtml)}
                 <div class="tt-pb-item">
                     <label class="tt-pb-item-label" for="tt_pb_keep_recent_char">保留最新角色楼层</label>
                     <input id="tt_pb_keep_recent_char" class="tt-pb-num-input" type="number" min="0" max="20" value="${cfg.keepRecentCharCount}" />
@@ -1005,9 +1263,10 @@ function buildSettingsPanel() {
             <div class="tt-pb-btn-grid">
                 <button id="tt_pb_btn_refresh" type="button" class="tt-pb-action-btn">刷新诊断</button>
                 <button id="tt_pb_btn_regex_audit" type="button" class="tt-pb-action-btn">体检正则</button>
+                <button id="tt_pb_btn_regex_bench" type="button" class="tt-pb-action-btn">正则测速</button>
+                <button id="tt_pb_btn_clean_swipes" type="button" class="tt-pb-action-btn">清理隐藏分支</button>
                 <button id="tt_pb_btn_rescan" type="button" class="tt-pb-action-btn">收起旧楼</button>
                 <button id="tt_pb_btn_expand_all" type="button" class="tt-pb-action-btn">全部展开</button>
-                <button id="tt_pb_btn_clean_swipes" type="button" class="tt-pb-action-btn tt-pb-span-2">清理隐藏分支</button>
             </div>
         </div>
     </div>
@@ -1043,7 +1302,8 @@ function buildSettingsPanel() {
 
     bindCheckbox('tt_pb_enabled', 'enabled', () => { applyBodyClasses(); scheduleScan(50); });
     bindCheckbox('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
-    bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => scheduleScan(50));
+    bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
+    bindCheckbox('tt_pb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_keep_last_swipe', 'keepLastSwipeOnClean');
     bindCheckbox('tt_pb_audit_global', 'auditGlobalRegex');
     bindCheckbox('tt_pb_audit_preset', 'auditPresetRegex');
@@ -1056,12 +1316,13 @@ function buildSettingsPanel() {
 
     document.getElementById('tt_pb_btn_refresh')?.addEventListener('click', refreshStatsUI);
     document.getElementById('tt_pb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
+    document.getElementById('tt_pb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
     document.getElementById('tt_pb_btn_rescan')?.addEventListener('click', () => {
         removeRecollapseBars(document.getElementById('chat') || document);
-        document.querySelectorAll('#chat iframe[data-tt-pb-expanded]').forEach((el) => {
+        document.querySelectorAll('#chat [data-tt-pb-expanded]').forEach((el) => {
             delete el.dataset.ttPbExpanded;
         });
-        scanOldMessagesIframes();
+        scanOldMessages();
     });
     document.getElementById('tt_pb_btn_expand_all')?.addEventListener('click', () => {
         restoreAllCollapsed();
@@ -1130,7 +1391,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.2.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.4.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

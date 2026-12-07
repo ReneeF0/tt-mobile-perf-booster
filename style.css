@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TT Perf Booster v1.2.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
+   TT Perf Booster v1.4.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
@@ -26,7 +26,21 @@ body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_lis
     touch-action: manipulation;
 }
 
-/* 1. 旧角色楼层 iframe 无损零高度收起（绝不移出 DOM，绝不使用 display:none 锁死高度） */
+/* 长列表扁平条目行级排版隔离（不用 content-visibility，iOS 绝不跳动/白板，防预设翻页与开关卡死） */
+body.tt-pb-drawer-fast #completion_prompt_manager_list > .completion_prompt_manager_prompt,
+body.tt-pb-drawer-fast #rm_print_characters_block > .character_select,
+body.tt-pb-drawer-fast #rm_print_characters_block > .group_select,
+body.tt-pb-drawer-fast #bg_menu_content .bg_example,
+body.tt-pb-drawer-fast #bg_menu_content .bg_folder_tile,
+body.tt-pb-drawer-fast #user_avatar_block > .avatar-container {
+    contain: layout style;
+}
+
+/* 1. 旧角色楼层无损收起：纯 HTML 用 display:none 零开销秒开；iframe 用零高度收起防销毁上下文 */
+.tt-pb-html-collapsed {
+    display: none !important;
+}
+
 .tt-pb-iframe-collapsed {
     height: 0 !important;
     min-height: 0 !important;
