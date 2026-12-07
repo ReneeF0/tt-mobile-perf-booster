@@ -3,6 +3,7 @@ const PANEL_ID = 'tt_pb_settings_panel';
 
 const DEFAULT_SETTINGS = {
     enabled: true,
+    drawerInstantScroll: true,
     collapseOldIframes: true,
     keepRecentCharCount: 1,
     pauseMediaInBackground: true,
@@ -80,6 +81,12 @@ function saveSettings() {
         ctx.saveSettingsDebounced();
     }
 }
+function applyBodyClasses() {
+    const cfg = getSettings();
+    const active = !!cfg.enabled;
+    document.body.classList.toggle('tt-pb-drawer-fast', active && !!cfg.drawerInstantScroll);
+}
+
 
 // ----------------------------------------------------------------------------
 // 模块 A：极轻量 O(1) 旧角色楼层 iframe 无损收起（零同步回流、零主题干预）
@@ -963,7 +970,7 @@ function buildSettingsPanel() {
     const html = `
 <div id="${PANEL_ID}" class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-        <b>🪶 TT 专属轻量性能助手 v1.0</b>
+        <b>🪶 TT 专属轻量性能助手 v1.1</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -977,6 +984,12 @@ function buildSettingsPanel() {
                 <input id="tt_pb_enabled" type="checkbox" ${cfg.enabled ? 'checked' : ''} />
                 <span>启用 TT 轻量助手总开关</span>
             </label>
+
+            <label class="checkbox_label">
+                <input id="tt_pb_drawer_fast" type="checkbox" ${cfg.drawerInstantScroll ? 'checked' : ''} />
+                <span>⚡ 全顶栏抽屉首滑秒响（消除打开抽屉第一下滑动的卡顿延迟）</span>
+            </label>
+            <div class="tt-pb-hint">覆盖预设/API/A格式化/世界书/美化/背景/拓展/人设/角色库，不改动任何主题样式与字体。</div>
 
             <label class="checkbox_label">
                 <input id="tt_pb_collapse_iframes" type="checkbox" ${cfg.collapseOldIframes ? 'checked' : ''} />
@@ -1050,7 +1063,8 @@ function buildSettingsPanel() {
         });
     };
 
-    bindCheckbox('tt_pb_enabled', 'enabled', () => scheduleScan(50));
+    bindCheckbox('tt_pb_enabled', 'enabled', () => { applyBodyClasses(); scheduleScan(50); });
+    bindCheckbox('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
     bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => scheduleScan(50));
     bindCheckbox('tt_pb_bg_media', 'pauseMediaInBackground');
     bindCheckbox('tt_pb_keep_last_swipe', 'keepLastSwipeOnClean');
@@ -1097,6 +1111,7 @@ async function init() {
     isInitialized = true;
 
     const env = detectEnv();
+    applyBodyClasses();
     buildSettingsPanel();
 
     const { eventSource, event_types } = ctx;
@@ -1139,7 +1154,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.0.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.1.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
