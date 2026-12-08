@@ -1229,7 +1229,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.4</span>
+                <span class="tt-pb-env-tag">v1.4.1</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1391,7 +1391,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.4.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.4.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

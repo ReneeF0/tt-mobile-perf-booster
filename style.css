@@ -1,29 +1,14 @@
 /* ==========================================================================
-   TT Perf Booster v1.4.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
+   TT Perf Booster v1.4.1 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
-/* 0. 全顶栏抽屉首滑秒响优化（零主题/字体/毛玻璃修改）
-   - 取消 TT 原生 .openDrawer 上的 hide-scroll 锁滚动动画，打开即刻可滑；
-   - 仅在抽屉处于 .openDrawer 展开态时预热 GPU 滚动层，关闭即释放不占 iOS 内存。 */
+/* 0. 顶栏抽屉首滑秒响优化（零主题/字体/毛玻璃修改，彻底避免世界书嵌套滚动卡死）
+   - 仅取消 TT 原生 .openDrawer 上的 hide-scroll 锁滚动动画，打开即刻可滑；
+   - 彻底移除内外双层 will-change: scroll-position 与 -webkit-overflow-scrolling: touch，
+     完全免干预 #WorldInfo / #world_popup_entries_list，根治 iOS WKWebView 滑动世界书卡死。 */
 body.tt-pb-drawer-fast .drawer-content.openDrawer {
     animation: none !important;
-    will-change: scroll-position;
-    -webkit-overflow-scrolling: touch;
-    overscroll-behavior-y: contain;
-    touch-action: manipulation;
-}
-
-body.tt-pb-drawer-fast .drawer-content.openDrawer .scrollableInner,
-body.tt-pb-drawer-fast #WorldInfo.openDrawer #world_popup_entries_list,
-body.tt-pb-drawer-fast #Backgrounds.openDrawer #bg_menu_content,
-body.tt-pb-drawer-fast #PersonaManagement.openDrawer #user_avatar_block,
-body.tt-pb-drawer-fast #right-nav-panel.openDrawer #rm_print_characters_block,
-body.tt-pb-drawer-fast #left-nav-panel.openDrawer #completion_prompt_manager_list {
-    will-change: scroll-position;
-    -webkit-overflow-scrolling: touch;
-    overscroll-behavior-y: contain;
-    touch-action: manipulation;
 }
 
 /* 长列表扁平条目行级排版隔离（不用 content-visibility，iOS 绝不跳动/白板，防预设翻页与开关卡死） */
