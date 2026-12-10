@@ -171,6 +171,47 @@ function installNoopDomGuard() {
     guardProp(HTMLElement.prototype, 'title', (v) => (v == null ? '' : String(v)));
     guardProp(HTMLElement.prototype, 'tabIndex', (v) => Number(v));
     guardProp(Element.prototype, 'className', (v) => (v == null ? '' : String(v)));
+
+    try {
+        const origAdd = DOMTokenList.prototype.add;
+        if (typeof origAdd === 'function') {
+            DOMTokenList.prototype.add = function (...tokens) {
+                if (noopGuardActive && tokens.length > 0) {
+                    let allHave = true;
+                    for (let i = 0; i < tokens.length; i++) {
+                        if (!this.contains(tokens[i])) {
+                            allHave = false;
+                            break;
+                        }
+                    }
+                    if (allHave) {
+                        noopBlockedTotal++;
+                        return;
+                    }
+                }
+                return origAdd.apply(this, tokens);
+            };
+        }
+        const origRemove = DOMTokenList.prototype.remove;
+        if (typeof origRemove === 'function') {
+            DOMTokenList.prototype.remove = function (...tokens) {
+                if (noopGuardActive && tokens.length > 0) {
+                    let anyHas = false;
+                    for (let i = 0; i < tokens.length; i++) {
+                        if (this.contains(tokens[i])) {
+                            anyHas = true;
+                            break;
+                        }
+                    }
+                    if (!anyHas) {
+                        noopBlockedTotal++;
+                        return;
+                    }
+                }
+                return origRemove.apply(this, tokens);
+            };
+        }
+    } catch (_) {}
 }
 
 function syncNoopGuardState() {
@@ -1293,7 +1334,7 @@ async function cleanHiddenSwipes(btnEl) {
 
 
 // ----------------------------------------------------------------------------
-// 模块 E：3 秒发热与后台空转体检（仅点击时运行 3 秒，平时零后台开销）
+// 模块 E：3 秒发热与后台空转体检（含精准调用栈溯源，仅点击时运行 3 秒，平时零开销）
 // ----------------------------------------------------------------------------
 let isHeatScanning = false;
 
@@ -1301,31 +1342,70 @@ function describeExactTarget(rec) {
     const node = rec.target;
     const el = node && node.nodeType === 1 ? node : node?.parentElement;
     if (!el) return null;
-    if (el.closest && el.closest(`#${PANEL_ID}`)) return null; // 忽略本助手面板自身
+    if (el.closest && el.closest(`#${PANEL_ID}`)) return null;
 
-    const what = rec.type === 'attributes'
-        ? `[改属性:${rec.attributeName || '?'}]`
-        : (rec.type === 'characterData' ? '[改文字]' : '[增删节点]');
+    let what;
+    if (rec.type === 'attributes') {
+        const attr = rec.attributeName || '?';
+        const oldV = rec.oldValue == null ? '∅' : String(rec.oldValue).slice(0, 22);
+        const newV = el.getAttribute(attr);
+        const newStr = newV == null ? '∅' : String(newV).slice(0, 22);
+        what = oldV === newStr
+            ? `[同值重写:${attr}]`
+            : `[改:${attr} ${oldV}→${newStr}]`;
+    } else if (rec.type === 'characterData') {
+        what = '[改文字]';
+    } else {
+        what = '[增删节点]';
+    }
 
-    // 如果在拓展设置面板内，标出具体拓展名 + 子元素
     const extCard = el.closest?.('#extensions_settings > *, #extensions_settings2 > *');
     if (extCard) {
         return `拓展(${extractExtensionLabel(extCard)}) -> ${describeEl(el)} ${what}`;
     }
 
-    // 如果在聊天楼层内，标出楼层号 + 具体子元素
     const mes = el.closest?.('#chat .mes');
     if (mes) {
         const mid = mes.getAttribute('mesid') || '?';
         return `#${mid}楼 -> ${describeEl(el)} ${what}`;
     }
 
-    // 否则定位所属主区域 + 具体被修改的叶子/父元素，不再笼统归到 #sheld 或 #top-settings-holder
     let zone = '';
     if (el.closest?.('#top-settings-holder')) zone = '顶栏';
     else if (el.closest?.('#sheld')) zone = '主区';
     const selfDesc = describeEl(el);
     return zone ? `${zone} -> ${selfDesc} ${what}` : `${selfDesc} ${what}`;
+}
+
+function extractCallerFromStack(stackStr) {
+    if (!stackStr || typeof stackStr !== 'string') return null;
+    const lines = stackStr.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        // 跳过本助手自身帧和内置包装帧
+        if (line.includes('tt-perf-booster') || line.includes('tt_perf_booster') || line.includes('__ttPbTrace') || line.includes('extractCallerFromStack')) {
+            continue;
+        }
+        // 优先提取 script URL 路径或 blob/TH-script 标识
+        const urlMatch = line.match(/(?:https?:\/\/[^/\s)]+|tauri:\/\/[^/\s)]+|capacitor:\/\/[^/\s)]+)(\/[^\s):]+:\d+)/i);
+        if (urlMatch) {
+            const p = urlMatch[1];
+            // 精简过长路径，保留最后两段
+            const segs = p.split('/').filter(Boolean);
+            const shortPath = segs.length > 3 ? segs.slice(-3).join('/') : segs.join('/');
+            return shortPath.slice(0, 56);
+        }
+        // Safari/WKWebView 中常见的匿名/eval/函数名帧
+        const fnMatch = line.match(/^([^@\s]+)@/);
+        if (fnMatch && fnMatch[1] && !['global code', 'eval code', 'setAttribute', 'add', 'remove', 'toggle', 'appendChild', 'insertBefore'].includes(fnMatch[1])) {
+            return `fn:${fnMatch[1].slice(0, 40)}`;
+        }
+        if (line.includes('eval') || line.includes('blob:') || line.includes('Function')) {
+            return line.slice(0, 52);
+        }
+    }
+    return null;
 }
 
 function summarizeActiveIframes() {
@@ -1356,7 +1436,6 @@ function pauseInfiniteAnimationsOnce() {
             for (const a of document.getAnimations()) {
                 if (a.playState !== 'running') continue;
                 const timing = a.effect?.getComputedTiming?.();
-                // 仅暂停无限循环动画，绝不碰单次淡入/展开动画
                 if (timing && timing.iterations === Infinity) {
                     a.pause();
                     paused++;
@@ -1389,7 +1468,7 @@ function runHeatDiagnostics(btnEl) {
     }
 
     box.classList.add('open');
-    box.innerHTML = '<div>🌡️ <b>正在静默体检 3 秒，请先不要滑动或点击屏幕...</b></div><div class="tt-pb-hint">正在精准追踪：被频繁修改的具体元素与属性、主线程帧率、无限循环动画与活动 iframe 来源。</div>';
+    box.innerHTML = '<div>🌡️ <b>正在静默体检与堆栈溯源 3 秒，请勿触碰屏幕...</b></div><div class="tt-pb-hint">正在追踪：DOM 变动前后的值变化、触发改动的具体 JS 源文件名、帧率与活动 iframe。</div>';
 
     const DURATION_MS = 3000;
     const startTime = performance.now();
@@ -1398,6 +1477,51 @@ function runHeatDiagnostics(btnEl) {
     let resStartCount = 0;
     try {
         resStartCount = performance.getEntriesByType('resource').length;
+    } catch (_) {}
+
+    // 临时 3 秒调用栈采样（最多采样 80 次，零卡顿，3 秒后立刻还原）
+    const callerHits = new Map();
+    let sampleCount = 0;
+    let lastSampleTs = 0;
+    const recordCaller = (tag) => {
+        if (sampleCount >= 80) return;
+        const now = performance.now();
+        if (now - lastSampleTs < 18) return;
+        lastSampleTs = now;
+        sampleCount++;
+        try {
+            const caller = extractCallerFromStack(new Error().stack) || '匿名脚本/iframe沙盒';
+            const k = `${caller} (${tag})`;
+            callerHits.set(k, (callerHits.get(k) || 0) + 1);
+        } catch (_) {}
+    };
+
+    const origSetAttrNow = Element.prototype.setAttribute;
+    const origClassAddNow = DOMTokenList.prototype.add;
+    const origClassRemoveNow = DOMTokenList.prototype.remove;
+    const origAppendNow = Node.prototype.appendChild;
+
+    try {
+        Element.prototype.setAttribute = function __ttPbTraceSetAttr(name, value) {
+            if (isHeatScanning && (!this.closest || !this.closest(`#${PANEL_ID}`))) {
+                recordCaller(`setAttr:${name}`);
+            }
+            return origSetAttrNow.call(this, name, value);
+        };
+        DOMTokenList.prototype.add = function __ttPbTraceAdd(...args) {
+            if (isHeatScanning) recordCaller('classAdd');
+            return origClassAddNow.apply(this, args);
+        };
+        DOMTokenList.prototype.remove = function __ttPbTraceRem(...args) {
+            if (isHeatScanning) recordCaller('classRem');
+            return origClassRemoveNow.apply(this, args);
+        };
+        Node.prototype.appendChild = function __ttPbTraceAppend(child) {
+            if (isHeatScanning && (!this.closest || !this.closest(`#${PANEL_ID}`))) {
+                recordCaller('appendChild');
+            }
+            return origAppendNow.call(this, child);
+        };
     } catch (_) {}
 
     let totalMutations = 0;
@@ -1415,6 +1539,7 @@ function runHeatDiagnostics(btnEl) {
             childList: true,
             subtree: true,
             attributes: true,
+            attributeOldValue: true,
             characterData: true,
         });
     } catch (_) {}
@@ -1441,6 +1566,14 @@ function runHeatDiagnostics(btnEl) {
         isHeatScanning = false;
         if (rafId) cancelAnimationFrame(rafId);
         try { observer.disconnect(); } catch (_) {}
+        // 立刻还原临时采样钩子
+        try {
+            Element.prototype.setAttribute = origSetAttrNow;
+            DOMTokenList.prototype.add = origClassAddNow;
+            DOMTokenList.prototype.remove = origClassRemoveNow;
+            Node.prototype.appendChild = origAppendNow;
+        } catch (_) {}
+
         if (btnEl) {
             btnEl.disabled = false;
             btnEl.textContent = origBtnText;
@@ -1493,15 +1626,22 @@ function runHeatDiagnostics(btnEl) {
         const topMutators = Array.from(exactHits.entries())
             .sort((a, b) => b[1] - a[1])
             .slice(0, 8);
+        const topCallers = Array.from(callerHits.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 6);
 
         let verdict = '';
         if (totalMutations >= 30 || longFrames >= 5 || newReqs.length >= 4) {
-            verdict = '🔴 <b>判定：存在前台插件/脚本静默空转</b>（已精准标出下方被高频改动的具体元素和属性，可直接定位对应脚本）。';
+            verdict = '🔴 <b>判定：存在持续 DOM 改写空转</b>（已列出下方“调用源头追踪”与“改写前后值”，可直接定位是 TT 本体还是哪个插件/脚本）。';
         } else if (infiniteAnims >= 4 || iframeInfo.total >= 2 || canvases >= 2) {
-            verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（无限循环动画或活动 iframe 较多，可点下方暂停无限循环动画或收起旧楼）。';
+            verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（无限循环动画或活动 iframe 较多，可点下方暂停无限动画或收起旧楼）。';
         } else {
-            verdict = '🔵 <b>判定：前端网页十分安静（无插件空转）</b>。若此时依然秒烫，发热源在 <b>TT 2.5.1 原生层/Rust 后端</b>。';
+            verdict = '🔵 <b>判定：前端网页十分安静（无空转）</b>。若此时依然秒烫，发热源在 <b>TT 2.5.1 原生层/Rust 后端</b>。';
         }
+
+        const callerHtml = topCallers.length > 0
+            ? `<div class="tt-pb-section-title">🎯 调用源头追踪 Top ${topCallers.length}</div><ul class="tt-pb-top-list">${topCallers.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
+            : '';
 
         const mutHtml = topMutators.length > 0
             ? `<div class="tt-pb-section-title">⚡ 3秒内精准 DOM 异动 Top ${topMutators.length}</div><ul class="tt-pb-top-list">${topMutators.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
@@ -1529,6 +1669,7 @@ function runHeatDiagnostics(btnEl) {
             `<div>DOM 后台异动：<b>${totalMutations}</b> 次 ｜ 静默请求：<b>${newReqs.length}</b> 次</div>`,
             `<div>已拦截无效空转写入：<b>${noopBlockedTotal - blockedStart}</b> 次（累计 <b>${noopBlockedTotal}</b> 次）</div>`,
             `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${iframeInfo.total}</b> ｜ Canvas：<b>${canvases}</b></div>`,
+            callerHtml,
             mutHtml,
             iframeHtml,
             reqHtml,
@@ -1576,7 +1717,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.6.0</span>
+                <span class="tt-pb-env-tag">v1.6.1</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1745,7 +1886,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.6.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.6.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
