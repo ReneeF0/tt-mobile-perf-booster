@@ -4,6 +4,7 @@ const PANEL_ID = 'tt_pb_settings_panel';
 const DEFAULT_SETTINGS = {
     enabled: true,
     drawerInstantScroll: true,
+    noopDomGuard: true,
     gentleGpuCool: false,
     collapseOldIframes: true,
     collapseOldHtml: true,
@@ -87,7 +88,100 @@ function applyBodyClasses() {
     const active = !!cfg.enabled;
     document.body.classList.toggle('tt-pb-drawer-fast', active && !!cfg.drawerInstantScroll);
     document.body.classList.toggle('tt-pb-gpu-cool', active && !!cfg.gentleGpuCool);
+    syncNoopGuardState();
 }
+
+// ----------------------------------------------------------------------------
+// 模块 0：通用防插件空转拦截（拦截第三方脚本重复写入相同 DOM 属性，阻断死循环）
+// ----------------------------------------------------------------------------
+let noopGuardInstalled = false;
+let noopGuardActive = false;
+let noopBlockedTotal = 0;
+
+const NOOP_GUARD_SKIP_ATTRS = new Set([
+    'src', 'srcdoc', 'href', 'value', 'checked', 'selected', 'open', 'style',
+]);
+
+function installNoopDomGuard() {
+    if (noopGuardInstalled) return;
+    noopGuardInstalled = true;
+
+    try {
+        const origSetAttr = Element.prototype.setAttribute;
+        if (typeof origSetAttr === 'function') {
+            Element.prototype.setAttribute = function (name, value) {
+                if (noopGuardActive && typeof name === 'string') {
+                    const lower = name.toLowerCase();
+                    if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
+                        const strVal = String(value);
+                        if (this.hasAttribute(name) && this.getAttribute(name) === strVal) {
+                            noopBlockedTotal++;
+                            return;
+                        }
+                    }
+                }
+                return origSetAttr.call(this, name, value);
+            };
+        }
+    } catch (_) {}
+
+    try {
+        const origToggleAttr = Element.prototype.toggleAttribute;
+        if (typeof origToggleAttr === 'function') {
+            Element.prototype.toggleAttribute = function (name, force) {
+                if (noopGuardActive && force !== undefined && typeof name === 'string') {
+                    const lower = name.toLowerCase();
+                    if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
+                        const has = this.hasAttribute(name);
+                        if (Boolean(force) === has) {
+                            noopBlockedTotal++;
+                            return has;
+                        }
+                    }
+                }
+                return origToggleAttr.apply(this, arguments);
+            };
+        }
+    } catch (_) {}
+
+    const guardProp = (proto, prop, normalize) => {
+        try {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+            if (!desc || !desc.configurable || typeof desc.get !== 'function' || typeof desc.set !== 'function') return;
+            Object.defineProperty(proto, prop, {
+                configurable: true,
+                enumerable: desc.enumerable,
+                get: desc.get,
+                set(val) {
+                    if (noopGuardActive) {
+                        try {
+                            if (normalize(val) === desc.get.call(this)) {
+                                noopBlockedTotal++;
+                                return;
+                            }
+                        } catch (_) {}
+                    }
+                    desc.set.call(this, val);
+                },
+            });
+        } catch (_) {}
+    };
+
+    guardProp(HTMLElement.prototype, 'hidden', (v) => Boolean(v));
+    guardProp(HTMLElement.prototype, 'title', (v) => (v == null ? '' : String(v)));
+    guardProp(HTMLElement.prototype, 'tabIndex', (v) => Number(v));
+    guardProp(Element.prototype, 'className', (v) => (v == null ? '' : String(v)));
+}
+
+function syncNoopGuardState() {
+    const cfg = getSettings();
+    const shouldRun = Boolean(cfg.enabled && cfg.noopDomGuard);
+    if (shouldRun && !noopGuardInstalled) {
+        installNoopDomGuard();
+    }
+    noopGuardActive = shouldRun;
+}
+
 
 
 // ----------------------------------------------------------------------------
@@ -1300,6 +1394,7 @@ function runHeatDiagnostics(btnEl) {
     const DURATION_MS = 3000;
     const startTime = performance.now();
 
+    const blockedStart = noopBlockedTotal;
     let resStartCount = 0;
     try {
         resStartCount = performance.getEntriesByType('resource').length;
@@ -1432,6 +1527,7 @@ function runHeatDiagnostics(btnEl) {
             `<div class="tt-pb-section-title">📈 核心指标</div>`,
             `<div>主线程帧率：<b>${avgFps} fps</b> ｜ 卡顿长帧：<b>${longFrames}</b> 次（最长 ${Math.round(maxFrameGap)}ms）</div>`,
             `<div>DOM 后台异动：<b>${totalMutations}</b> 次 ｜ 静默请求：<b>${newReqs.length}</b> 次</div>`,
+            `<div>已拦截无效空转写入：<b>${noopBlockedTotal - blockedStart}</b> 次（累计 <b>${noopBlockedTotal}</b> 次）</div>`,
             `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${iframeInfo.total}</b> ｜ Canvas：<b>${canvases}</b></div>`,
             mutHtml,
             iframeHtml,
@@ -1480,13 +1576,14 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.5.1</span>
+                <span class="tt-pb-env-tag">v1.6.0</span>
             </div>
 
             <div class="tt-pb-card">
                 <div class="tt-pb-card-title">核心优化</div>
                 ${toggleRow('tt_pb_enabled', '总开关', cfg.enabled)}
                 ${toggleRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
+                ${toggleRow('tt_pb_noop_guard', '防插件空转拦截', cfg.noopDomGuard)}
                 ${toggleRow('tt_pb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
                 ${toggleRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
                 ${toggleRow('tt_pb_collapse_html', '收起旧楼纯 HTML 状态栏', cfg.collapseOldHtml)}
@@ -1555,6 +1652,7 @@ function buildSettingsPanel() {
 
     bindCheckbox('tt_pb_enabled', 'enabled', () => { applyBodyClasses(); scheduleScan(50); });
     bindCheckbox('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
+    bindCheckbox('tt_pb_noop_guard', 'noopDomGuard', applyBodyClasses);
     bindCheckbox('tt_pb_gpu_cool', 'gentleGpuCool', applyBodyClasses);
     bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
@@ -1647,7 +1745,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.5.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.6.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
