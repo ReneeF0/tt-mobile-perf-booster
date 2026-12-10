@@ -4,6 +4,7 @@ const PANEL_ID = 'tt_pb_settings_panel';
 const DEFAULT_SETTINGS = {
     enabled: true,
     drawerInstantScroll: true,
+    gentleGpuCool: false,
     collapseOldIframes: true,
     collapseOldHtml: true,
     keepRecentCharCount: 1,
@@ -85,6 +86,7 @@ function applyBodyClasses() {
     const cfg = getSettings();
     const active = !!cfg.enabled;
     document.body.classList.toggle('tt-pb-drawer-fast', active && !!cfg.drawerInstantScroll);
+    document.body.classList.toggle('tt-pb-gpu-cool', active && !!cfg.gentleGpuCool);
 }
 
 
@@ -1195,6 +1197,199 @@ async function cleanHiddenSwipes(btnEl) {
     }
 }
 
+
+// ----------------------------------------------------------------------------
+// 模块 E：3 秒发热与后台空转体检（仅点击时运行 3 秒，平时零后台开销）
+// ----------------------------------------------------------------------------
+let isHeatScanning = false;
+
+function resolveMutationOwner(node) {
+    const el = node && node.nodeType === 1 ? node : node?.parentElement;
+    if (!el) return '未知节点';
+    if (el.closest && el.closest(`#${PANEL_ID}`)) return null; // 忽略本助手面板自身
+
+    const extCard = el.closest?.('#extensions_settings > *, #extensions_settings2 > *');
+    if (extCard) return `拓展面板: ${extractExtensionLabel(extCard)}`;
+
+    if (el.closest?.('#chat')) {
+        const mes = el.closest('.mes');
+        const mid = mes ? mes.getAttribute('mesid') : '';
+        return mid ? `聊天楼层 (#${mid})` : '聊天区 (#chat)';
+    }
+
+    // 定位顶层浮层或主容器
+    let cur = el;
+    while (cur && cur.parentElement && cur.parentElement !== document.body) {
+        cur = cur.parentElement;
+    }
+    if (cur && cur.parentElement === document.body) {
+        return describeEl(cur);
+    }
+    return describeEl(el);
+}
+
+function runHeatDiagnostics(btnEl) {
+    const box = document.getElementById('tt_pb_regex_audit_box');
+    if (!box) return;
+    if (isHeatScanning) {
+        if (window.toastr) window.toastr.info('正在进行 3 秒发热体检，请稍候...');
+        return;
+    }
+
+    isHeatScanning = true;
+    const origBtnText = btnEl ? btnEl.textContent : '3秒发热体检';
+    if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '检测中 (3s)...';
+    }
+
+    box.classList.add('open');
+    box.innerHTML = '<div>🌡️ <b>正在静默体检 3 秒，请先不要滑动或点击屏幕...</b></div><div class="tt-pb-hint">正在监测：主线程帧率、DOM 后台异动、静默网络请求、GPU 持续动画与活动 iframe。</div>';
+
+    const DURATION_MS = 3000;
+    const startTime = performance.now();
+
+    // 1. 记录初始网络资源条目数
+    let resStartCount = 0;
+    try {
+        resStartCount = performance.getEntriesByType('resource').length;
+    } catch (_) {}
+
+    // 2. 临时监听 DOM 异动（3 秒后立刻断开）
+    let totalMutations = 0;
+    const ownerHits = new Map();
+    const observer = new MutationObserver((records) => {
+        for (const rec of records) {
+            const owner = resolveMutationOwner(rec.target);
+            if (!owner) continue;
+            totalMutations++;
+            ownerHits.set(owner, (ownerHits.get(owner) || 0) + 1);
+        }
+    });
+    try {
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+        });
+    } catch (_) {}
+
+    // 3. 监测空闲帧率与长帧 (>50ms)
+    let frameCount = 0;
+    let longFrames = 0;
+    let maxFrameGap = 0;
+    let lastFrameTime = startTime;
+    let rafId = null;
+
+    const tick = (now) => {
+        const gap = now - lastFrameTime;
+        lastFrameTime = now;
+        frameCount++;
+        if (gap > maxFrameGap) maxFrameGap = gap;
+        if (gap >= 50) longFrames++;
+        if (now - startTime < DURATION_MS && isHeatScanning) {
+            rafId = requestAnimationFrame(tick);
+        }
+    };
+    rafId = requestAnimationFrame(tick);
+
+    setTimeout(() => {
+        isHeatScanning = false;
+        if (rafId) cancelAnimationFrame(rafId);
+        try { observer.disconnect(); } catch (_) {}
+        if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = origBtnText;
+        }
+
+        const elapsedSec = Math.max(0.5, (performance.now() - startTime) / 1000);
+        const avgFps = Math.round(frameCount / elapsedSec);
+
+        // 统计 3 秒内新增的静默网络请求
+        const newReqs = [];
+        try {
+            const allRes = performance.getEntriesByType('resource');
+            for (let i = resStartCount; i < allRes.length; i++) {
+                const entry = allRes[i];
+                if (!entry || !entry.name) continue;
+                try {
+                    const u = new URL(entry.name, location.href);
+                    newReqs.push(u.pathname);
+                } catch (_) {
+                    newReqs.push(String(entry.name).slice(0, 60));
+                }
+            }
+        } catch (_) {}
+
+        const reqCounts = new Map();
+        for (const p of newReqs) {
+            reqCounts.set(p, (reqCounts.get(p) || 0) + 1);
+        }
+        const topReqs = Array.from(reqCounts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 5);
+
+        // 扫描 GPU 持续动画与重型元素
+        let runningAnims = 0;
+        let infiniteAnims = 0;
+        try {
+            if (typeof document.getAnimations === 'function') {
+                const anims = document.getAnimations();
+                for (const a of anims) {
+                    if (a.playState === 'running') {
+                        runningAnims++;
+                        const timing = a.effect?.getComputedTiming?.();
+                        if (timing && timing.iterations === Infinity) {
+                            infiniteAnims++;
+                        }
+                    }
+                }
+            }
+        } catch (_) {}
+
+        const activeIframes = document.querySelectorAll('iframe:not(.tt-pb-iframe-collapsed)').length;
+        const canvases = document.querySelectorAll('canvas').length;
+        const topMutators = Array.from(ownerHits.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 5);
+
+        // 综合研判发热源
+        let verdict = '';
+        if (totalMutations >= 30 || longFrames >= 5 || newReqs.length >= 4) {
+            verdict = '🔴 <b>判定：存在前台插件/脚本静默空转</b>（即使不操作也在持续改 DOM 或发请求，请优先排查下方排行靠前的对象）。';
+        } else if (infiniteAnims >= 4 || activeIframes >= 2 || canvases >= 2) {
+            verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（循环动画/活动 iframe/画布较多，可尝试开启「温和 GPU 降温」或收起旧楼 iframe）。';
+        } else {
+            verdict = '🔵 <b>判定：前端网页十分安静（无插件空转）</b>。若此时机身依然很快发烫，发热源大概率在 <b>TT 2.5.1 的 Rust 原生后端或 iOS WKWebView 底层</b>，前端拓展无法拦截，建议反馈官方或暂回 2.3.0。';
+        }
+
+        const mutHtml = topMutators.length > 0
+            ? `<div class="tt-pb-section-title">⚡ 3秒内 DOM 异动大户</div><ul class="tt-pb-top-list">${topMutators.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
+            : '';
+
+        const reqHtml = topReqs.length > 0
+            ? `<div class="tt-pb-section-title">🌐 3秒内静默请求 (${newReqs.length} 次)</div><ul class="tt-pb-top-list">${topReqs.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
+            : '';
+
+        box.innerHTML = [
+            `<div>🌡️ <b>3 秒静默发热体检结果</b></div>`,
+            `<div>${verdict}</div>`,
+            `<div class="tt-pb-section-title">📈 核心指标</div>`,
+            `<div>主线程帧率：<b>${avgFps} fps</b> ｜ 卡顿长帧：<b>${longFrames}</b> 次（最长 ${Math.round(maxFrameGap)}ms）</div>`,
+            `<div>DOM 后台异动：<b>${totalMutations}</b> 次 ｜ 静默请求：<b>${newReqs.length}</b> 次</div>`,
+            `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${activeIframes}</b> ｜ Canvas：<b>${canvases}</b></div>`,
+            mutHtml,
+            reqHtml,
+            `<button id="tt_pb_heat_close_box" type="button" class="tt-pb-action-btn" style="margin-top:4px;">收起体检</button>`,
+        ].join('');
+
+        document.getElementById('tt_pb_heat_close_box')?.addEventListener('click', () => {
+            box.classList.remove('open');
+        });
+    }, DURATION_MS);
+}
+
 // ----------------------------------------------------------------------------
 // 设置面板 UI 构建
 // ----------------------------------------------------------------------------
@@ -1229,13 +1424,14 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.4.1</span>
+                <span class="tt-pb-env-tag">v1.5.0</span>
             </div>
 
             <div class="tt-pb-card">
                 <div class="tt-pb-card-title">核心优化</div>
                 ${toggleRow('tt_pb_enabled', '总开关', cfg.enabled)}
                 ${toggleRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
+                ${toggleRow('tt_pb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
                 ${toggleRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
                 ${toggleRow('tt_pb_collapse_html', '收起旧楼纯 HTML 状态栏', cfg.collapseOldHtml)}
                 <div class="tt-pb-item">
@@ -1261,6 +1457,7 @@ function buildSettingsPanel() {
             <div id="tt_pb_regex_audit_box" class="tt-pb-regex-audit-box"></div>
 
             <div class="tt-pb-btn-grid">
+                <button id="tt_pb_btn_heat_scan" type="button" class="tt-pb-action-btn tt-pb-span-2">3秒发热与空转体检</button>
                 <button id="tt_pb_btn_refresh" type="button" class="tt-pb-action-btn">刷新诊断</button>
                 <button id="tt_pb_btn_regex_audit" type="button" class="tt-pb-action-btn">体检正则</button>
                 <button id="tt_pb_btn_regex_bench" type="button" class="tt-pb-action-btn">正则测速</button>
@@ -1302,6 +1499,7 @@ function buildSettingsPanel() {
 
     bindCheckbox('tt_pb_enabled', 'enabled', () => { applyBodyClasses(); scheduleScan(50); });
     bindCheckbox('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
+    bindCheckbox('tt_pb_gpu_cool', 'gentleGpuCool', applyBodyClasses);
     bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_keep_last_swipe', 'keepLastSwipeOnClean');
@@ -1314,6 +1512,8 @@ function buildSettingsPanel() {
         scheduleScan(50);
     });
 
+    const heatBtn = document.getElementById('tt_pb_btn_heat_scan');
+    heatBtn?.addEventListener('click', () => runHeatDiagnostics(heatBtn));
     document.getElementById('tt_pb_btn_refresh')?.addEventListener('click', refreshStatsUI);
     document.getElementById('tt_pb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
     document.getElementById('tt_pb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
@@ -1391,7 +1591,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.4.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.5.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

@@ -1,12 +1,13 @@
-# TT Perf Booster v1.4.1 (TauriTavern 专属轻量性能助手)
+# TT Perf Booster v1.5.0 (TauriTavern 专属轻量性能助手)
 
-专为 **TauriTavern 2.3.0 (iOS/Android/Desktop)** 与 **TauriTavern 2.5.1** 独立定制，零美化主题修改、零字号改动、零后台停歌干扰。
+专为 **TauriTavern 2.3.0 / 2.5.1 (iOS/Android/Desktop)** 独立定制，零美化主题字体改动、零后台停歌干扰、零世界书卡死。
 
-## v1.4.1 紧急修复
+## v1.5.0 核心升级
 
-1. **彻底修复开启拓展后滑动世界书卡死**：
-   - 移除了此前叠加在 `.drawer-content.openDrawer` 与 `#WorldInfo` / `#world_popup_entries_list` 内外双层容器上的 `will-change: scroll-position`、`-webkit-overflow-scrolling: touch`、`overscroll-behavior-y: contain` 与 `touch-action: manipulation`；
-   - 解决 iOS WKWebView 在超长复杂表单（世界书）上因双重合成滚动层与嵌套手势锁导致的滑动假死问题。
-2. **保留安全有效的抽屉与长列表优化**：
-   - 仅保留 `animation: none !important` 解除 TT 原生 `hide-scroll` 锁滚动动画（打开抽屉即刻可滑）；
-   - 保留预设条目、角色列表、背景图库等纯扁平长列表的 `contain: layout style` 行级隔离，以及旧楼收起、双向正则体检、正则测速与隐藏分支清理。
+1. **新增「3秒发热与空转体检」按钮（平时零后台开销）**：
+   - 点击后静默监测 3 秒，一次性检测**主线程帧率与长帧、DOM 后台异动大户（精确到具体拓展面板或顶层浮层）、静默网络轮询、运行中无限循环动画与活动 iframe/Canvas**；
+   - 自动给出三类明确结论：**🔴 插件/脚本静默空转**、**🟡 GPU 持续渲染负载偏高**、或 **🔵 前端完全安静（实锤 TT 2.5.1 底层/Rust 后端发热）**，无需手动逐个关闭几十个拓展排查。
+2. **新增「温和 GPU 降温」可选开关（默认关闭）**：
+   - 仅去除 `#bg1`/`#bg_custom` 背景滤镜模糊与 `#chat .mes` 阴影；
+   - **绝不触碰 `--SmartThemeBlurStrength`、字号或折叠栏动画**，兼顾美化主题完整性与 iOS 降温尝试。
+3. **保留全部稳定能力**：顶栏抽屉首滑优化、预设/长列表行级排版隔离、旧楼 `iframe` 与纯 HTML 状态栏无损秒开、双向正则体检、正则测速与隐藏分支清理。
