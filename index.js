@@ -6,6 +6,8 @@ const DEFAULT_SETTINGS = {
     drawerInstantScroll: true,
     noopDomGuard: true,
     gentleGpuCool: false,
+    flushSaveOnHide: true,
+    wakeLockOnGen: true,
     collapseOldIframes: true,
     collapseOldHtml: true,
     keepRecentCharCount: 1,
@@ -605,6 +607,7 @@ export async function registerChatSurface() {
 // ----------------------------------------------------------------------------
 function resetGenerationState() {
     isGenerating = false;
+    releaseGenWakeLock();
     if (genWatchdogTimer) {
         clearTimeout(genWatchdogTimer);
         genWatchdogTimer = null;
@@ -613,15 +616,20 @@ function resetGenerationState() {
 
 function onGenerationStart() {
     isGenerating = true;
+    acquireGenWakeLock();
     if (genWatchdogTimer) clearTimeout(genWatchdogTimer);
     genWatchdogTimer = setTimeout(() => {
         genWatchdogTimer = null;
         isGenerating = false;
+        releaseGenWakeLock();
     }, 180000);
 }
 
 function onGenerationEnd() {
     resetGenerationState();
+    markChatDirty();
+    // 生成结束后立即兜底落盘一次，防止刚生成完立刻切后台丢最新一条
+    setTimeout(() => flushSaveIfDirty(true), 120);
     scheduleScan(750);
 }
 
@@ -1353,6 +1361,100 @@ function pauseInfiniteAnimationsOnce() {
     }
 }
 
+
+// ----------------------------------------------------------------------------
+// 模块 F：切后台秒存防丢消息（变动标记+冷却） & 生成期防息屏（零定时、不碰音频）
+// ----------------------------------------------------------------------------
+let chatDirty = false;
+let isFlushingSave = false;
+let lastFlushSaveTs = 0;
+let wakeLockSentinel = null;
+const FLUSH_SAVE_COOLDOWN_MS = 3500;
+
+function markChatDirty() {
+    chatDirty = true;
+}
+
+function clearChatDirty() {
+    chatDirty = false;
+}
+
+function flushSaveIfDirty(forceImmediate = false) {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.flushSaveOnHide) return;
+    if (!chatDirty || isFlushingSave) return;
+
+    const now = Date.now();
+    if (!forceImmediate && now - lastFlushSaveTs < FLUSH_SAVE_COOLDOWN_MS) return;
+
+    const ctx = getContextSafe();
+    if (!ctx || !Array.isArray(ctx.chat) || ctx.chat.length === 0) {
+        chatDirty = false;
+        return;
+    }
+
+    const saveFn = typeof ctx.saveChatConditional === 'function'
+        ? ctx.saveChatConditional
+        : (typeof ctx.saveChat === 'function' ? ctx.saveChat : null);
+    if (!saveFn) return;
+
+    chatDirty = false;
+    isFlushingSave = true;
+    lastFlushSaveTs = now;
+    try {
+        const res = saveFn.call(ctx);
+        if (res && typeof res.finally === 'function') {
+            res.finally(() => { isFlushingSave = false; });
+        } else {
+            isFlushingSave = false;
+        }
+    } catch (_) {
+        isFlushingSave = false;
+    }
+}
+
+async function acquireGenWakeLock() {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.wakeLockOnGen) return;
+    if (document.visibilityState !== 'visible') return;
+    if (!navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+    if (wakeLockSentinel && !wakeLockSentinel.released) return;
+
+    try {
+        const sentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel = sentinel;
+        sentinel.addEventListener('release', () => {
+            if (wakeLockSentinel === sentinel) {
+                wakeLockSentinel = null;
+            }
+        });
+    } catch (_) {}
+}
+
+function releaseGenWakeLock() {
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    if (sentinel && !sentinel.released && typeof sentinel.release === 'function') {
+        try {
+            sentinel.release().catch(() => {});
+        } catch (_) {}
+    }
+}
+
+function onPageHideOrBackground() {
+    // 仅在聊天确实有未落盘变动时触发一次存盘，绝不碰任何音频/媒体播放
+    flushSaveIfDirty(false);
+    releaseGenWakeLock();
+}
+
+function onVisibilityChangeForSaveAndWake() {
+    if (document.visibilityState === 'hidden') {
+        onPageHideOrBackground();
+    } else if (document.visibilityState === 'visible' && isGenerating) {
+        acquireGenWakeLock();
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 设置面板 UI 构建
 // ----------------------------------------------------------------------------
@@ -1387,7 +1489,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.0.0</span>
+                <span class="tt-pb-env-tag">v2.1.0</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1396,6 +1498,8 @@ function buildSettingsPanel() {
                 ${toggleRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
                 ${toggleRow('tt_pb_noop_guard', '防插件空转拦截', cfg.noopDomGuard)}
                 ${toggleRow('tt_pb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
+                ${toggleRow('tt_pb_flush_save', '切后台秒存防丢消息', cfg.flushSaveOnHide)}
+                ${toggleRow('tt_pb_wake_lock', '生成期防息屏', cfg.wakeLockOnGen)}
                 ${toggleRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
                 ${toggleRow('tt_pb_collapse_html', '收起旧楼纯 HTML 状态栏', cfg.collapseOldHtml)}
                 <div class="tt-pb-item">
@@ -1461,10 +1565,21 @@ function buildSettingsPanel() {
         });
     };
 
-    bindCheckbox('tt_pb_enabled', 'enabled', () => { applyBodyClasses(); scheduleScan(50); });
+    bindCheckbox('tt_pb_enabled', 'enabled', () => {
+        applyBodyClasses();
+        if (!getSettings().enabled) releaseGenWakeLock();
+        scheduleScan(50);
+    });
     bindCheckbox('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
     bindCheckbox('tt_pb_noop_guard', 'noopDomGuard', applyBodyClasses);
     bindCheckbox('tt_pb_gpu_cool', 'gentleGpuCool', applyBodyClasses);
+    bindCheckbox('tt_pb_flush_save', 'flushSaveOnHide', () => {
+        if (!getSettings().flushSaveOnHide) clearChatDirty();
+    });
+    bindCheckbox('tt_pb_wake_lock', 'wakeLockOnGen', () => {
+        if (!getSettings().wakeLockOnGen) releaseGenWakeLock();
+        else if (isGenerating) acquireGenWakeLock();
+    });
     bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_keep_last_swipe', 'keepLastSwipeOnClean');
@@ -1548,14 +1663,35 @@ async function init() {
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, onGenerationEnd);
         }
+
+        // 变动标记：仅在聊天确实发生写入/编辑/切分支时标记待存
+        const dirtyEvents = [
+            event_types.MESSAGE_SENT,
+            event_types.MESSAGE_RECEIVED,
+            event_types.CHARACTER_MESSAGE_RENDERED,
+            event_types.MESSAGE_EDITED,
+            event_types.MESSAGE_SWIPED,
+        ].filter(Boolean);
+        for (const ev of dirtyEvents) {
+            eventSource.on(ev, markChatDirty);
+        }
+        if (event_types.CHAT_CHANGED) {
+            eventSource.on(event_types.CHAT_CHANGED, clearChatDirty);
+        }
+        if (event_types.CHAT_LOADED) {
+            eventSource.on(event_types.CHAT_LOADED, clearChatDirty);
+        }
     }
+
+    document.addEventListener('visibilitychange', onVisibilityChangeForSaveAndWake);
+    window.addEventListener('pagehide', onPageHideOrBackground);
 
 
     if (!env.isBoundedSurface) {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v2.0.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v2.1.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
