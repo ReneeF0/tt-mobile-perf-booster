@@ -97,10 +97,21 @@ function applyBodyClasses() {
 let noopGuardInstalled = false;
 let noopGuardActive = false;
 let noopBlockedTotal = 0;
+let onNoopBlockedTrace = null;
+const SELF_SCRIPT_URL = (() => {
+    try { return new URL(import.meta.url).pathname; } catch (_) { return ''; }
+})();
 
 const NOOP_GUARD_SKIP_ATTRS = new Set([
     'src', 'srcdoc', 'href', 'value', 'checked', 'selected', 'open', 'style',
 ]);
+
+function recordNoopBlock(tag) {
+    noopBlockedTotal++;
+    if (typeof onNoopBlockedTrace === 'function') {
+        try { onNoopBlockedTrace(tag); } catch (_) {}
+    }
+}
 
 function installNoopDomGuard() {
     if (noopGuardInstalled) return;
@@ -115,7 +126,7 @@ function installNoopDomGuard() {
                     if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
                         const strVal = String(value);
                         if (this.hasAttribute(name) && this.getAttribute(name) === strVal) {
-                            noopBlockedTotal++;
+                            recordNoopBlock(`拦截setAttr:${name}`);
                             return;
                         }
                     }
@@ -134,7 +145,7 @@ function installNoopDomGuard() {
                     if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
                         const has = this.hasAttribute(name);
                         if (Boolean(force) === has) {
-                            noopBlockedTotal++;
+                            recordNoopBlock(`拦截toggleAttr:${name}`);
                             return has;
                         }
                     }
@@ -156,7 +167,7 @@ function installNoopDomGuard() {
                     if (noopGuardActive) {
                         try {
                             if (normalize(val) === desc.get.call(this)) {
-                                noopBlockedTotal++;
+                                recordNoopBlock(`拦截prop:${prop}`);
                                 return;
                             }
                         } catch (_) {}
@@ -185,7 +196,7 @@ function installNoopDomGuard() {
                         }
                     }
                     if (allHave) {
-                        noopBlockedTotal++;
+                        recordNoopBlock('拦截classAdd');
                         return;
                     }
                 }
@@ -204,7 +215,7 @@ function installNoopDomGuard() {
                         }
                     }
                     if (!anyHas) {
-                        noopBlockedTotal++;
+                        recordNoopBlock('拦截classRem');
                         return;
                     }
                 }
@@ -1380,32 +1391,43 @@ function describeExactTarget(rec) {
 function extractCallerFromStack(stackStr) {
     if (!stackStr || typeof stackStr !== 'string') return null;
     const lines = stackStr.split('\n');
-    for (let i = 0; i < lines.length; i++) {
+    const frames = [];
+    for (let i = 0; i < lines.length && frames.length < 2; i++) {
         const line = lines[i].trim();
         if (!line) continue;
-        // 跳过本助手自身帧和内置包装帧
-        if (line.includes('tt-perf-booster') || line.includes('tt_perf_booster') || line.includes('__ttPbTrace') || line.includes('extractCallerFromStack')) {
+        // 严格跳过本助手自身文件（无论文件夹名是 tt-perf-booster 还是 tt-mobile-perf-booster）
+        if (
+            (SELF_SCRIPT_URL && line.includes(SELF_SCRIPT_URL))
+            || line.includes('perf-booster')
+            || line.includes('perf_booster')
+            || line.includes('__ttPbTrace')
+            || line.includes('recordNoopBlock')
+            || line.includes('extractCallerFromStack')
+            || line.includes('recordCaller')
+        ) {
             continue;
         }
-        // 优先提取 script URL 路径或 blob/TH-script 标识
+        // 跳过纯 jQuery 底层转发帧，继续往上找真正调用 jQuery 的业务脚本
+        if (/jquery[^/\s]*\.js/i.test(line)) {
+            continue;
+        }
         const urlMatch = line.match(/(?:https?:\/\/[^/\s)]+|tauri:\/\/[^/\s)]+|capacitor:\/\/[^/\s)]+)(\/[^\s):]+:\d+)/i);
         if (urlMatch) {
-            const p = urlMatch[1];
-            // 精简过长路径，保留最后两段
-            const segs = p.split('/').filter(Boolean);
+            const segs = urlMatch[1].split('/').filter(Boolean);
             const shortPath = segs.length > 3 ? segs.slice(-3).join('/') : segs.join('/');
-            return shortPath.slice(0, 56);
+            frames.push(shortPath.slice(0, 56));
+            continue;
         }
-        // Safari/WKWebView 中常见的匿名/eval/函数名帧
         const fnMatch = line.match(/^([^@\s]+)@/);
-        if (fnMatch && fnMatch[1] && !['global code', 'eval code', 'setAttribute', 'add', 'remove', 'toggle', 'appendChild', 'insertBefore'].includes(fnMatch[1])) {
-            return `fn:${fnMatch[1].slice(0, 40)}`;
+        if (fnMatch && fnMatch[1] && !['global code', 'eval code', 'setAttribute', 'toggleAttribute', 'add', 'remove', 'toggle', 'appendChild', 'insertBefore', 'set', 'get'].includes(fnMatch[1])) {
+            frames.push(`fn:${fnMatch[1].slice(0, 38)}`);
+            continue;
         }
         if (line.includes('eval') || line.includes('blob:') || line.includes('Function')) {
-            return line.slice(0, 52);
+            frames.push(line.slice(0, 48));
         }
     }
-    return null;
+    return frames.length > 0 ? frames.join(' ← ') : null;
 }
 
 function summarizeActiveIframes() {
@@ -1496,10 +1518,16 @@ function runHeatDiagnostics(btnEl) {
         } catch (_) {}
     };
 
+    const slowTasks = [];
+    onNoopBlockedTrace = (tag) => {
+        if (isHeatScanning) recordCaller(tag);
+    };
+
     const origSetAttrNow = Element.prototype.setAttribute;
     const origClassAddNow = DOMTokenList.prototype.add;
     const origClassRemoveNow = DOMTokenList.prototype.remove;
     const origAppendNow = Node.prototype.appendChild;
+    const origSetTimeoutNow = window.setTimeout;
 
     try {
         Element.prototype.setAttribute = function __ttPbTraceSetAttr(name, value) {
@@ -1521,6 +1549,24 @@ function runHeatDiagnostics(btnEl) {
                 recordCaller('appendChild');
             }
             return origAppendNow.call(this, child);
+        };
+        window.setTimeout = function __ttPbTraceTimeout(fn, delay, ...rest) {
+            if (isHeatScanning && typeof fn === 'function' && slowTasks.length < 40) {
+                const regCaller = extractCallerFromStack(new Error().stack) || (fn.name ? `fn:${fn.name}` : '匿名定时任务');
+                const wrapped = function (...a) {
+                    const t0 = performance.now();
+                    try {
+                        return fn.apply(this, a);
+                    } finally {
+                        const dt = performance.now() - t0;
+                        if (dt >= 25) {
+                            slowTasks.push({ src: regCaller, ms: dt, delay: Number(delay) || 0 });
+                        }
+                    }
+                };
+                return origSetTimeoutNow.call(this, wrapped, delay, ...rest);
+            }
+            return origSetTimeoutNow.call(this, fn, delay, ...rest);
         };
     } catch (_) {}
 
@@ -1562,16 +1608,18 @@ function runHeatDiagnostics(btnEl) {
     };
     rafId = requestAnimationFrame(tick);
 
-    setTimeout(() => {
+    origSetTimeoutNow(() => {
         isHeatScanning = false;
         if (rafId) cancelAnimationFrame(rafId);
         try { observer.disconnect(); } catch (_) {}
         // 立刻还原临时采样钩子
+        onNoopBlockedTrace = null;
         try {
             Element.prototype.setAttribute = origSetAttrNow;
             DOMTokenList.prototype.add = origClassAddNow;
             DOMTokenList.prototype.remove = origClassRemoveNow;
             Node.prototype.appendChild = origAppendNow;
+            window.setTimeout = origSetTimeoutNow;
         } catch (_) {}
 
         if (btnEl) {
@@ -1630,14 +1678,31 @@ function runHeatDiagnostics(btnEl) {
             .sort((a, b) => b[1] - a[1])
             .slice(0, 6);
 
+        const slowTaskMap = new Map();
+        for (const t of slowTasks) {
+            const cur = slowTaskMap.get(t.src) || { count: 0, maxMs: 0 };
+            cur.count++;
+            if (t.ms > cur.maxMs) cur.maxMs = t.ms;
+            slowTaskMap.set(t.src, cur);
+        }
+        const topSlowTasks = Array.from(slowTaskMap.entries())
+            .sort((a, b) => b[1].maxMs - a[1].maxMs)
+            .slice(0, 5);
+
         let verdict = '';
-        if (totalMutations >= 30 || longFrames >= 5 || newReqs.length >= 4) {
-            verdict = '🔴 <b>判定：存在持续 DOM 改写空转</b>（已列出下方“调用源头追踪”与“改写前后值”，可直接定位是 TT 本体还是哪个插件/脚本）。';
+        if (totalMutations >= 30 || newReqs.length >= 4) {
+            verdict = '🔴 <b>判定：存在持续 DOM 改写空转</b>（请看下方“调用源头追踪”与“精准 DOM 异动”）。';
+        } else if (longFrames >= 5) {
+            verdict = '🟠 <b>判定：DOM 已安静，但主线程仍存在周期性卡顿长帧</b>（有定时任务/脚本或 TT 2.5.1 底层在周期性占用 CPU，请看下方“调用源头”与“耗时定时任务”）。';
         } else if (infiniteAnims >= 4 || iframeInfo.total >= 2 || canvases >= 2) {
             verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（无限循环动画或活动 iframe 较多，可点下方暂停无限动画或收起旧楼）。';
         } else {
             verdict = '🔵 <b>判定：前端网页十分安静（无空转）</b>。若此时依然秒烫，发热源在 <b>TT 2.5.1 原生层/Rust 后端</b>。';
         }
+
+        const slowTaskHtml = topSlowTasks.length > 0
+            ? `<div class="tt-pb-section-title">⏱️ 耗时定时任务 (≥25ms)</div><ul class="tt-pb-top-list">${topSlowTasks.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v.count} 次</b>（最长 ${Math.round(v.maxMs)}ms）</li>`).join('')}</ul>`
+            : '';
 
         const callerHtml = topCallers.length > 0
             ? `<div class="tt-pb-section-title">🎯 调用源头追踪 Top ${topCallers.length}</div><ul class="tt-pb-top-list">${topCallers.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
@@ -1669,6 +1734,7 @@ function runHeatDiagnostics(btnEl) {
             `<div>DOM 后台异动：<b>${totalMutations}</b> 次 ｜ 静默请求：<b>${newReqs.length}</b> 次</div>`,
             `<div>已拦截无效空转写入：<b>${noopBlockedTotal - blockedStart}</b> 次（累计 <b>${noopBlockedTotal}</b> 次）</div>`,
             `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${iframeInfo.total}</b> ｜ Canvas：<b>${canvases}</b></div>`,
+            slowTaskHtml,
             callerHtml,
             mutHtml,
             iframeHtml,
@@ -1717,7 +1783,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.6.1</span>
+                <span class="tt-pb-env-tag">v1.6.2</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1886,7 +1952,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.6.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.6.2 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
