@@ -1,6 +1,103 @@
 const MODULE_NAME = 'tt_perf_booster';
 const PANEL_ID = 'tt_pb_settings_panel';
 
+// ----------------------------------------------------------------------------
+// 开机级轻量 setInterval 登记器（平时零开销，仅在 3 秒发热体检时统计耗时）
+// ----------------------------------------------------------------------------
+const SELF_SCRIPT_URL = (() => {
+    try { return new URL(import.meta.url).pathname; } catch (_) { return ''; }
+})();
+const trackedIntervals = new Map();
+let isHeatScanning = false;
+
+function extractEarlyCaller(stackStr) {
+    if (!stackStr || typeof stackStr !== 'string') return null;
+    const lines = stackStr.split('\n');
+    const frames = [];
+    for (let i = 0; i < lines.length && frames.length < 2; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        if (
+            (SELF_SCRIPT_URL && line.includes(SELF_SCRIPT_URL))
+            || line.includes('perf-booster')
+            || line.includes('perf_booster')
+            || line.includes('__ttPbTrace')
+            || line.includes('recordNoopBlock')
+            || line.includes('extractEarlyCaller')
+            || line.includes('extractCallerFromStack')
+            || line.includes('recordCaller')
+        ) {
+            continue;
+        }
+        if (/jquery[^/\s]*\.js/i.test(line)) continue;
+        const urlMatch = line.match(/(?:https?:\/\/[^/\s)]+|tauri:\/\/[^/\s)]+|capacitor:\/\/[^/\s)]+)(\/[^\s):]+:\d+)/i);
+        if (urlMatch) {
+            const segs = urlMatch[1].split('/').filter(Boolean);
+            const shortPath = segs.length > 3 ? segs.slice(-3).join('/') : segs.join('/');
+            frames.push(shortPath.slice(0, 56));
+            continue;
+        }
+        const fnMatch = line.match(/^([^@\s]+)@/);
+        if (fnMatch && fnMatch[1] && !['global code', 'eval code', 'setAttribute', 'toggleAttribute', 'add', 'remove', 'toggle', 'appendChild', 'insertBefore', 'set', 'get', 'setInterval', 'setTimeout', 'requestAnimationFrame'].includes(fnMatch[1])) {
+            frames.push(`fn:${fnMatch[1].slice(0, 38)}`);
+            continue;
+        }
+        if (line.includes('eval') || line.includes('blob:') || line.includes('Function')) {
+            frames.push(line.slice(0, 48));
+        }
+    }
+    return frames.length > 0 ? frames.join(' ← ') : null;
+}
+
+(function installBootIntervalTracker() {
+    if (window.__ttPbIntervalTrackerInstalled) return;
+    window.__ttPbIntervalTrackerInstalled = true;
+    try {
+        const origSetInt = window.setInterval;
+        const origClrInt = window.clearInterval;
+        if (typeof origSetInt !== 'function') return;
+
+        window.setInterval = function __ttPbTraceSetInt(fn, delay, ...rest) {
+            if (typeof fn !== 'function') {
+                return origSetInt.call(this, fn, delay, ...rest);
+            }
+            let src = null;
+            try { src = extractEarlyCaller(new Error().stack); } catch (_) {}
+            const meta = {
+                src: src || (fn.name ? `fn:${fn.name}` : '匿名setInterval'),
+                delay: Number(delay) || 0,
+                hits: 0,
+                totalMs: 0,
+                maxMs: 0,
+            };
+            const wrapped = function (...a) {
+                if (!isHeatScanning) {
+                    return fn.apply(this, a);
+                }
+                const t0 = performance.now();
+                try {
+                    return fn.apply(this, a);
+                } finally {
+                    const dt = performance.now() - t0;
+                    meta.hits++;
+                    meta.totalMs += dt;
+                    if (dt > meta.maxMs) meta.maxMs = dt;
+                }
+            };
+            const id = origSetInt.call(this, wrapped, delay, ...rest);
+            trackedIntervals.set(id, meta);
+            return id;
+        };
+
+        window.clearInterval = function __ttPbTraceClrInt(id) {
+            trackedIntervals.delete(id);
+            return origClrInt.call(this, id);
+        };
+    } catch (_) {}
+})();
+
+
+
 const DEFAULT_SETTINGS = {
     enabled: true,
     drawerInstantScroll: true,
@@ -98,9 +195,7 @@ let noopGuardInstalled = false;
 let noopGuardActive = false;
 let noopBlockedTotal = 0;
 let onNoopBlockedTrace = null;
-const SELF_SCRIPT_URL = (() => {
-    try { return new URL(import.meta.url).pathname; } catch (_) { return ''; }
-})();
+
 
 const NOOP_GUARD_SKIP_ATTRS = new Set([
     'src', 'srcdoc', 'href', 'value', 'checked', 'selected', 'open', 'style',
@@ -1347,7 +1442,7 @@ async function cleanHiddenSwipes(btnEl) {
 // ----------------------------------------------------------------------------
 // 模块 E：3 秒发热与后台空转体检（含精准调用栈溯源，仅点击时运行 3 秒，平时零开销）
 // ----------------------------------------------------------------------------
-let isHeatScanning = false;
+
 
 function describeExactTarget(rec) {
     const node = rec.target;
@@ -1518,7 +1613,15 @@ function runHeatDiagnostics(btnEl) {
         } catch (_) {}
     };
 
+    for (const meta of trackedIntervals.values()) {
+        meta.hits = 0;
+        meta.totalMs = 0;
+        meta.maxMs = 0;
+    }
     const slowTasks = [];
+    const slowRafs = [];
+    const ipcHits = new Map();
+    let ipcTotal = 0;
     onNoopBlockedTrace = (tag) => {
         if (isHeatScanning) recordCaller(tag);
     };
@@ -1528,6 +1631,9 @@ function runHeatDiagnostics(btnEl) {
     const origClassRemoveNow = DOMTokenList.prototype.remove;
     const origAppendNow = Node.prototype.appendChild;
     const origSetTimeoutNow = window.setTimeout;
+    const origRafNow = window.requestAnimationFrame;
+    const tauriInt = window.__TAURI_INTERNALS__;
+    const origTauriInvoke = tauriInt && typeof tauriInt.invoke === 'function' ? tauriInt.invoke : null;
 
     try {
         Element.prototype.setAttribute = function __ttPbTraceSetAttr(name, value) {
@@ -1559,7 +1665,7 @@ function runHeatDiagnostics(btnEl) {
                         return fn.apply(this, a);
                     } finally {
                         const dt = performance.now() - t0;
-                        if (dt >= 25) {
+                        if (dt >= 15) {
                             slowTasks.push({ src: regCaller, ms: dt, delay: Number(delay) || 0 });
                         }
                     }
@@ -1568,6 +1674,36 @@ function runHeatDiagnostics(btnEl) {
             }
             return origSetTimeoutNow.call(this, fn, delay, ...rest);
         };
+        if (typeof origRafNow === 'function') {
+            window.requestAnimationFrame = function __ttPbTraceRaf(fn) {
+                if (isHeatScanning && typeof fn === 'function' && slowRafs.length < 40) {
+                    const regCaller = extractCallerFromStack(new Error().stack) || (fn.name ? `fn:${fn.name}` : '匿名rAF');
+                    const wrapped = function (ts) {
+                        const t0 = performance.now();
+                        try {
+                            return fn(ts);
+                        } finally {
+                            const dt = performance.now() - t0;
+                            if (dt >= 15) {
+                                slowRafs.push({ src: regCaller, ms: dt });
+                            }
+                        }
+                    };
+                    return origRafNow.call(this, wrapped);
+                }
+                return origRafNow.call(this, fn);
+            };
+        }
+        if (origTauriInvoke) {
+            tauriInt.invoke = function __ttPbTraceInvoke(cmd, args, options) {
+                if (isHeatScanning) {
+                    ipcTotal++;
+                    const k = String(cmd || 'unknown');
+                    ipcHits.set(k, (ipcHits.get(k) || 0) + 1);
+                }
+                return origTauriInvoke.call(this, cmd, args, options);
+            };
+        }
     } catch (_) {}
 
     let totalMutations = 0;
@@ -1603,10 +1739,10 @@ function runHeatDiagnostics(btnEl) {
         if (gap > maxFrameGap) maxFrameGap = gap;
         if (gap >= 50) longFrames++;
         if (now - startTime < DURATION_MS && isHeatScanning) {
-            rafId = requestAnimationFrame(tick);
+            rafId = origRafNow.call(window, tick);
         }
     };
-    rafId = requestAnimationFrame(tick);
+    rafId = origRafNow.call(window, tick);
 
     origSetTimeoutNow(() => {
         isHeatScanning = false;
@@ -1620,6 +1756,8 @@ function runHeatDiagnostics(btnEl) {
             DOMTokenList.prototype.remove = origClassRemoveNow;
             Node.prototype.appendChild = origAppendNow;
             window.setTimeout = origSetTimeoutNow;
+            if (typeof origRafNow === 'function') window.requestAnimationFrame = origRafNow;
+            if (tauriInt && origTauriInvoke) tauriInt.invoke = origTauriInvoke;
         } catch (_) {}
 
         if (btnEl) {
@@ -1693,15 +1831,45 @@ function runHeatDiagnostics(btnEl) {
         if (totalMutations >= 30 || newReqs.length >= 4) {
             verdict = '🔴 <b>判定：存在持续 DOM 改写空转</b>（请看下方“调用源头追踪”与“精准 DOM 异动”）。';
         } else if (longFrames >= 5) {
-            verdict = '🟠 <b>判定：DOM 已安静，但主线程仍存在周期性卡顿长帧</b>（有定时任务/脚本或 TT 2.5.1 底层在周期性占用 CPU，请看下方“调用源头”与“耗时定时任务”）。';
+            if (activeIntervals.length === 0 && topSlowTasks.length === 0 && topSlowRafs.length === 0 && ipcTotal === 0) {
+                verdict = '🟣 <b>实锤：所有第三方拓展定时任务与前端调用均为空，但仍稳定出现周期性长帧！</b>发热与卡顿源在 <b>TT 2.5.1 核心预启动循环或 iOS WKWebView/Rust 底层</b>（前端拓展无法拦截）。';
+            } else {
+                verdict = '🟠 <b>判定：DOM 已安静，但主线程存在周期性卡顿长帧</b>（已抓取到下方的 setInterval / Tauri IPC / 慢回调，请直接查看元凶）。';
+            }
         } else if (infiniteAnims >= 4 || iframeInfo.total >= 2 || canvases >= 2) {
             verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（无限循环动画或活动 iframe 较多，可点下方暂停无限动画或收起旧楼）。';
         } else {
             verdict = '🔵 <b>判定：前端网页十分安静（无空转）</b>。若此时依然秒烫，发热源在 <b>TT 2.5.1 原生层/Rust 后端</b>。';
         }
 
+        const activeIntervals = Array.from(trackedIntervals.values())
+            .filter((m) => m.hits > 0)
+            .sort((a, b) => (b.totalMs - a.totalMs) || (b.hits - a.hits))
+            .slice(0, 6);
+
+        const intervalHtml = activeIntervals.length > 0
+            ? `<div class="tt-pb-section-title">⏰ 3秒内活跃的 setInterval (${activeIntervals.length} 个)</div><ul class="tt-pb-top-list">${activeIntervals.map((m) => `<li>${escapeHtml(m.src)} [${m.delay}ms]：<b>${m.hits} 次</b>（总 ${m.totalMs.toFixed(1)}ms / 最长 ${m.maxMs.toFixed(1)}ms）</li>`).join('')}</ul>`
+            : '';
+
+        const rafMap = new Map();
+        for (const r of slowRafs) {
+            const cur = rafMap.get(r.src) || { count: 0, maxMs: 0 };
+            cur.count++;
+            if (r.ms > cur.maxMs) cur.maxMs = r.ms;
+            rafMap.set(r.src, cur);
+        }
+        const topSlowRafs = Array.from(rafMap.entries()).sort((a, b) => b[1].maxMs - a[1].maxMs).slice(0, 5);
+        const rafHtml = topSlowRafs.length > 0
+            ? `<div class="tt-pb-section-title">🎞️ 耗时帧回调 rAF (≥15ms)</div><ul class="tt-pb-top-list">${topSlowRafs.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v.count} 次</b>（最长 ${Math.round(v.maxMs)}ms）</li>`).join('')}</ul>`
+            : '';
+
+        const topIpc = Array.from(ipcHits.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
+        const ipcHtml = topIpc.length > 0
+            ? `<div class="tt-pb-section-title">🦀 3秒内 Tauri Rust 后端调用 (${ipcTotal} 次)</div><ul class="tt-pb-top-list">${topIpc.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
+            : '';
+
         const slowTaskHtml = topSlowTasks.length > 0
-            ? `<div class="tt-pb-section-title">⏱️ 耗时定时任务 (≥25ms)</div><ul class="tt-pb-top-list">${topSlowTasks.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v.count} 次</b>（最长 ${Math.round(v.maxMs)}ms）</li>`).join('')}</ul>`
+            ? `<div class="tt-pb-section-title">⏱️ 耗时 setTimeout (≥15ms)</div><ul class="tt-pb-top-list">${topSlowTasks.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v.count} 次</b>（最长 ${Math.round(v.maxMs)}ms）</li>`).join('')}</ul>`
             : '';
 
         const callerHtml = topCallers.length > 0
@@ -1734,6 +1902,9 @@ function runHeatDiagnostics(btnEl) {
             `<div>DOM 后台异动：<b>${totalMutations}</b> 次 ｜ 静默请求：<b>${newReqs.length}</b> 次</div>`,
             `<div>已拦截无效空转写入：<b>${noopBlockedTotal - blockedStart}</b> 次（累计 <b>${noopBlockedTotal}</b> 次）</div>`,
             `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${iframeInfo.total}</b> ｜ Canvas：<b>${canvases}</b></div>`,
+            intervalHtml,
+            ipcHtml,
+            rafHtml,
             slowTaskHtml,
             callerHtml,
             mutHtml,
@@ -1783,7 +1954,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.6.2</span>
+                <span class="tt-pb-env-tag">v1.6.3</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1952,7 +2123,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.6.2 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.6.3 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
