@@ -1,103 +1,6 @@
 const MODULE_NAME = 'tt_perf_booster';
 const PANEL_ID = 'tt_pb_settings_panel';
 
-// ----------------------------------------------------------------------------
-// 开机级轻量 setInterval 登记器（平时零开销，仅在 3 秒发热体检时统计耗时）
-// ----------------------------------------------------------------------------
-const SELF_SCRIPT_URL = (() => {
-    try { return new URL(import.meta.url).pathname; } catch (_) { return ''; }
-})();
-const trackedIntervals = new Map();
-let isHeatScanning = false;
-
-function extractEarlyCaller(stackStr) {
-    if (!stackStr || typeof stackStr !== 'string') return null;
-    const lines = stackStr.split('\n');
-    const frames = [];
-    for (let i = 0; i < lines.length && frames.length < 2; i++) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        if (
-            (SELF_SCRIPT_URL && line.includes(SELF_SCRIPT_URL))
-            || line.includes('perf-booster')
-            || line.includes('perf_booster')
-            || line.includes('__ttPbTrace')
-            || line.includes('recordNoopBlock')
-            || line.includes('extractEarlyCaller')
-            || line.includes('extractCallerFromStack')
-            || line.includes('recordCaller')
-        ) {
-            continue;
-        }
-        if (/jquery[^/\s]*\.js/i.test(line)) continue;
-        const urlMatch = line.match(/(?:https?:\/\/[^/\s)]+|tauri:\/\/[^/\s)]+|capacitor:\/\/[^/\s)]+)(\/[^\s):]+:\d+)/i);
-        if (urlMatch) {
-            const segs = urlMatch[1].split('/').filter(Boolean);
-            const shortPath = segs.length > 3 ? segs.slice(-3).join('/') : segs.join('/');
-            frames.push(shortPath.slice(0, 56));
-            continue;
-        }
-        const fnMatch = line.match(/^([^@\s]+)@/);
-        if (fnMatch && fnMatch[1] && !['global code', 'eval code', 'setAttribute', 'toggleAttribute', 'add', 'remove', 'toggle', 'appendChild', 'insertBefore', 'set', 'get', 'setInterval', 'setTimeout', 'requestAnimationFrame'].includes(fnMatch[1])) {
-            frames.push(`fn:${fnMatch[1].slice(0, 38)}`);
-            continue;
-        }
-        if (line.includes('eval') || line.includes('blob:') || line.includes('Function')) {
-            frames.push(line.slice(0, 48));
-        }
-    }
-    return frames.length > 0 ? frames.join(' ← ') : null;
-}
-
-(function installBootIntervalTracker() {
-    if (window.__ttPbIntervalTrackerInstalled) return;
-    window.__ttPbIntervalTrackerInstalled = true;
-    try {
-        const origSetInt = window.setInterval;
-        const origClrInt = window.clearInterval;
-        if (typeof origSetInt !== 'function') return;
-
-        window.setInterval = function __ttPbTraceSetInt(fn, delay, ...rest) {
-            if (typeof fn !== 'function') {
-                return origSetInt.call(this, fn, delay, ...rest);
-            }
-            let src = null;
-            try { src = extractEarlyCaller(new Error().stack); } catch (_) {}
-            const meta = {
-                src: src || (fn.name ? `fn:${fn.name}` : '匿名setInterval'),
-                delay: Number(delay) || 0,
-                hits: 0,
-                totalMs: 0,
-                maxMs: 0,
-            };
-            const wrapped = function (...a) {
-                if (!isHeatScanning) {
-                    return fn.apply(this, a);
-                }
-                const t0 = performance.now();
-                try {
-                    return fn.apply(this, a);
-                } finally {
-                    const dt = performance.now() - t0;
-                    meta.hits++;
-                    meta.totalMs += dt;
-                    if (dt > meta.maxMs) meta.maxMs = dt;
-                }
-            };
-            const id = origSetInt.call(this, wrapped, delay, ...rest);
-            trackedIntervals.set(id, meta);
-            return id;
-        };
-
-        window.clearInterval = function __ttPbTraceClrInt(id) {
-            trackedIntervals.delete(id);
-            return origClrInt.call(this, id);
-        };
-    } catch (_) {}
-})();
-
-
-
 const DEFAULT_SETTINGS = {
     enabled: true,
     drawerInstantScroll: true,
@@ -193,20 +96,10 @@ function applyBodyClasses() {
 // ----------------------------------------------------------------------------
 let noopGuardInstalled = false;
 let noopGuardActive = false;
-let noopBlockedTotal = 0;
-let onNoopBlockedTrace = null;
-
 
 const NOOP_GUARD_SKIP_ATTRS = new Set([
     'src', 'srcdoc', 'href', 'value', 'checked', 'selected', 'open', 'style',
 ]);
-
-function recordNoopBlock(tag) {
-    noopBlockedTotal++;
-    if (typeof onNoopBlockedTrace === 'function') {
-        try { onNoopBlockedTrace(tag); } catch (_) {}
-    }
-}
 
 function installNoopDomGuard() {
     if (noopGuardInstalled) return;
@@ -221,7 +114,6 @@ function installNoopDomGuard() {
                     if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
                         const strVal = String(value);
                         if (this.hasAttribute(name) && this.getAttribute(name) === strVal) {
-                            recordNoopBlock(`拦截setAttr:${name}`);
                             return;
                         }
                     }
@@ -240,7 +132,6 @@ function installNoopDomGuard() {
                     if (!NOOP_GUARD_SKIP_ATTRS.has(lower)) {
                         const has = this.hasAttribute(name);
                         if (Boolean(force) === has) {
-                            recordNoopBlock(`拦截toggleAttr:${name}`);
                             return has;
                         }
                     }
@@ -262,8 +153,7 @@ function installNoopDomGuard() {
                     if (noopGuardActive) {
                         try {
                             if (normalize(val) === desc.get.call(this)) {
-                                recordNoopBlock(`拦截prop:${prop}`);
-                                return;
+                                    return;
                             }
                         } catch (_) {}
                     }
@@ -291,7 +181,6 @@ function installNoopDomGuard() {
                         }
                     }
                     if (allHave) {
-                        recordNoopBlock('拦截classAdd');
                         return;
                     }
                 }
@@ -310,7 +199,6 @@ function installNoopDomGuard() {
                         }
                     }
                     if (!anyHas) {
-                        recordNoopBlock('拦截classRem');
                         return;
                     }
                 }
@@ -1440,112 +1328,8 @@ async function cleanHiddenSwipes(btnEl) {
 
 
 // ----------------------------------------------------------------------------
-// 模块 E：3 秒发热与后台空转体检（含精准调用栈溯源，仅点击时运行 3 秒，平时零开销）
+// 模块 E：手动暂停无限循环动画（仅点击时生效，绝不自动干预渲染或折叠栏动画）
 // ----------------------------------------------------------------------------
-
-
-function describeExactTarget(rec) {
-    const node = rec.target;
-    const el = node && node.nodeType === 1 ? node : node?.parentElement;
-    if (!el) return null;
-    if (el.closest && el.closest(`#${PANEL_ID}`)) return null;
-
-    let what;
-    if (rec.type === 'attributes') {
-        const attr = rec.attributeName || '?';
-        const oldV = rec.oldValue == null ? '∅' : String(rec.oldValue).slice(0, 22);
-        const newV = el.getAttribute(attr);
-        const newStr = newV == null ? '∅' : String(newV).slice(0, 22);
-        what = oldV === newStr
-            ? `[同值重写:${attr}]`
-            : `[改:${attr} ${oldV}→${newStr}]`;
-    } else if (rec.type === 'characterData') {
-        what = '[改文字]';
-    } else {
-        what = '[增删节点]';
-    }
-
-    const extCard = el.closest?.('#extensions_settings > *, #extensions_settings2 > *');
-    if (extCard) {
-        return `拓展(${extractExtensionLabel(extCard)}) -> ${describeEl(el)} ${what}`;
-    }
-
-    const mes = el.closest?.('#chat .mes');
-    if (mes) {
-        const mid = mes.getAttribute('mesid') || '?';
-        return `#${mid}楼 -> ${describeEl(el)} ${what}`;
-    }
-
-    let zone = '';
-    if (el.closest?.('#top-settings-holder')) zone = '顶栏';
-    else if (el.closest?.('#sheld')) zone = '主区';
-    const selfDesc = describeEl(el);
-    return zone ? `${zone} -> ${selfDesc} ${what}` : `${selfDesc} ${what}`;
-}
-
-function extractCallerFromStack(stackStr) {
-    if (!stackStr || typeof stackStr !== 'string') return null;
-    const lines = stackStr.split('\n');
-    const frames = [];
-    for (let i = 0; i < lines.length && frames.length < 2; i++) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        // 严格跳过本助手自身文件（无论文件夹名是 tt-perf-booster 还是 tt-mobile-perf-booster）
-        if (
-            (SELF_SCRIPT_URL && line.includes(SELF_SCRIPT_URL))
-            || line.includes('perf-booster')
-            || line.includes('perf_booster')
-            || line.includes('__ttPbTrace')
-            || line.includes('recordNoopBlock')
-            || line.includes('extractCallerFromStack')
-            || line.includes('recordCaller')
-        ) {
-            continue;
-        }
-        // 跳过纯 jQuery 底层转发帧，继续往上找真正调用 jQuery 的业务脚本
-        if (/jquery[^/\s]*\.js/i.test(line)) {
-            continue;
-        }
-        const urlMatch = line.match(/(?:https?:\/\/[^/\s)]+|tauri:\/\/[^/\s)]+|capacitor:\/\/[^/\s)]+)(\/[^\s):]+:\d+)/i);
-        if (urlMatch) {
-            const segs = urlMatch[1].split('/').filter(Boolean);
-            const shortPath = segs.length > 3 ? segs.slice(-3).join('/') : segs.join('/');
-            frames.push(shortPath.slice(0, 56));
-            continue;
-        }
-        const fnMatch = line.match(/^([^@\s]+)@/);
-        if (fnMatch && fnMatch[1] && !['global code', 'eval code', 'setAttribute', 'toggleAttribute', 'add', 'remove', 'toggle', 'appendChild', 'insertBefore', 'set', 'get'].includes(fnMatch[1])) {
-            frames.push(`fn:${fnMatch[1].slice(0, 38)}`);
-            continue;
-        }
-        if (line.includes('eval') || line.includes('blob:') || line.includes('Function')) {
-            frames.push(line.slice(0, 48));
-        }
-    }
-    return frames.length > 0 ? frames.join(' ← ') : null;
-}
-
-function summarizeActiveIframes() {
-    const list = Array.from(document.querySelectorAll('iframe:not(.tt-pb-iframe-collapsed)'));
-    const counts = new Map();
-    for (const f of list) {
-        let loc = '页面外部/全局脚本';
-        if (f.closest?.('#chat')) {
-            const mes = f.closest('.mes');
-            loc = mes ? `聊天#${mes.getAttribute('mesid') || '?'}楼` : '聊天区';
-        } else if (f.closest?.('#top-settings-holder')) {
-            loc = '顶栏抽屉';
-        }
-        const idHint = f.id ? `#${f.id.slice(0, 20)}` : (f.className && typeof f.className === 'string' && f.className.trim() ? `.${f.className.trim().split(/\s+/)[0].slice(0, 20)}` : (f.name ? `[name=${f.name.slice(0, 18)}]` : '匿名iframe'));
-        const key = `${loc} (${idHint})`;
-        counts.set(key, (counts.get(key) || 0) + 1);
-    }
-    return {
-        total: list.length,
-        top: Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6),
-    };
-}
-
 function pauseInfiniteAnimationsOnce() {
     let paused = 0;
     try {
@@ -1562,362 +1346,11 @@ function pauseInfiniteAnimationsOnce() {
     } catch (_) {}
     if (window.toastr) {
         if (paused > 0) {
-            window.toastr.success(`已暂停当前 ${paused} 个无限循环动画（不影响折叠栏展开）。`);
+            window.toastr.success(`已暂停当前 ${paused} 个无限循环动画。`);
         } else {
             window.toastr.info('当前没有正在运行的无限循环动画。');
         }
     }
-}
-
-function runHeatDiagnostics(btnEl) {
-    const box = document.getElementById('tt_pb_regex_audit_box');
-    if (!box) return;
-    if (isHeatScanning) {
-        if (window.toastr) window.toastr.info('正在进行 3 秒发热体检，请稍候...');
-        return;
-    }
-
-    isHeatScanning = true;
-    const origBtnText = btnEl ? btnEl.textContent : '3秒发热与空转体检';
-    if (btnEl) {
-        btnEl.disabled = true;
-        btnEl.textContent = '检测中 (3s)...';
-    }
-
-    box.classList.add('open');
-    box.innerHTML = '<div>🌡️ <b>正在静默体检与堆栈溯源 3 秒，请勿触碰屏幕...</b></div><div class="tt-pb-hint">正在追踪：DOM 变动前后的值变化、触发改动的具体 JS 源文件名、帧率与活动 iframe。</div>';
-
-    const DURATION_MS = 3000;
-    const startTime = performance.now();
-
-    const blockedStart = noopBlockedTotal;
-    let resStartCount = 0;
-    try {
-        resStartCount = performance.getEntriesByType('resource').length;
-    } catch (_) {}
-
-    // 临时 3 秒调用栈采样（最多采样 80 次，零卡顿，3 秒后立刻还原）
-    const callerHits = new Map();
-    let sampleCount = 0;
-    let lastSampleTs = 0;
-    const recordCaller = (tag) => {
-        if (sampleCount >= 80) return;
-        const now = performance.now();
-        if (now - lastSampleTs < 18) return;
-        lastSampleTs = now;
-        sampleCount++;
-        try {
-            const caller = extractCallerFromStack(new Error().stack) || '匿名脚本/iframe沙盒';
-            const k = `${caller} (${tag})`;
-            callerHits.set(k, (callerHits.get(k) || 0) + 1);
-        } catch (_) {}
-    };
-
-    for (const meta of trackedIntervals.values()) {
-        meta.hits = 0;
-        meta.totalMs = 0;
-        meta.maxMs = 0;
-    }
-    const slowTasks = [];
-    const slowRafs = [];
-    const ipcHits = new Map();
-    let ipcTotal = 0;
-    onNoopBlockedTrace = (tag) => {
-        if (isHeatScanning) recordCaller(tag);
-    };
-
-    const origSetAttrNow = Element.prototype.setAttribute;
-    const origClassAddNow = DOMTokenList.prototype.add;
-    const origClassRemoveNow = DOMTokenList.prototype.remove;
-    const origAppendNow = Node.prototype.appendChild;
-    const origSetTimeoutNow = window.setTimeout;
-    const origRafNow = window.requestAnimationFrame;
-    const tauriInt = window.__TAURI_INTERNALS__;
-    const origTauriInvoke = tauriInt && typeof tauriInt.invoke === 'function' ? tauriInt.invoke : null;
-
-    try {
-        Element.prototype.setAttribute = function __ttPbTraceSetAttr(name, value) {
-            if (isHeatScanning && (!this.closest || !this.closest(`#${PANEL_ID}`))) {
-                recordCaller(`setAttr:${name}`);
-            }
-            return origSetAttrNow.call(this, name, value);
-        };
-        DOMTokenList.prototype.add = function __ttPbTraceAdd(...args) {
-            if (isHeatScanning) recordCaller('classAdd');
-            return origClassAddNow.apply(this, args);
-        };
-        DOMTokenList.prototype.remove = function __ttPbTraceRem(...args) {
-            if (isHeatScanning) recordCaller('classRem');
-            return origClassRemoveNow.apply(this, args);
-        };
-        Node.prototype.appendChild = function __ttPbTraceAppend(child) {
-            if (isHeatScanning && (!this.closest || !this.closest(`#${PANEL_ID}`))) {
-                recordCaller('appendChild');
-            }
-            return origAppendNow.call(this, child);
-        };
-        window.setTimeout = function __ttPbTraceTimeout(fn, delay, ...rest) {
-            if (isHeatScanning && typeof fn === 'function' && slowTasks.length < 40) {
-                const regCaller = extractCallerFromStack(new Error().stack) || (fn.name ? `fn:${fn.name}` : '匿名定时任务');
-                const wrapped = function (...a) {
-                    const t0 = performance.now();
-                    try {
-                        return fn.apply(this, a);
-                    } finally {
-                        const dt = performance.now() - t0;
-                        if (dt >= 15) {
-                            slowTasks.push({ src: regCaller, ms: dt, delay: Number(delay) || 0 });
-                        }
-                    }
-                };
-                return origSetTimeoutNow.call(this, wrapped, delay, ...rest);
-            }
-            return origSetTimeoutNow.call(this, fn, delay, ...rest);
-        };
-        if (typeof origRafNow === 'function') {
-            window.requestAnimationFrame = function __ttPbTraceRaf(fn) {
-                if (isHeatScanning && typeof fn === 'function' && slowRafs.length < 40) {
-                    const regCaller = extractCallerFromStack(new Error().stack) || (fn.name ? `fn:${fn.name}` : '匿名rAF');
-                    const wrapped = function (ts) {
-                        const t0 = performance.now();
-                        try {
-                            return fn(ts);
-                        } finally {
-                            const dt = performance.now() - t0;
-                            if (dt >= 15) {
-                                slowRafs.push({ src: regCaller, ms: dt });
-                            }
-                        }
-                    };
-                    return origRafNow.call(this, wrapped);
-                }
-                return origRafNow.call(this, fn);
-            };
-        }
-        if (origTauriInvoke) {
-            tauriInt.invoke = function __ttPbTraceInvoke(cmd, args, options) {
-                if (isHeatScanning) {
-                    ipcTotal++;
-                    const k = String(cmd || 'unknown');
-                    ipcHits.set(k, (ipcHits.get(k) || 0) + 1);
-                }
-                return origTauriInvoke.call(this, cmd, args, options);
-            };
-        }
-    } catch (_) {}
-
-    let totalMutations = 0;
-    const exactHits = new Map();
-    const observer = new MutationObserver((records) => {
-        for (const rec of records) {
-            const label = describeExactTarget(rec);
-            if (!label) continue;
-            totalMutations++;
-            exactHits.set(label, (exactHits.get(label) || 0) + 1);
-        }
-    });
-    try {
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            attributeOldValue: true,
-            characterData: true,
-        });
-    } catch (_) {}
-
-    let frameCount = 0;
-    let longFrames = 0;
-    let maxFrameGap = 0;
-    let lastFrameTime = startTime;
-    let rafId = null;
-
-    const tick = (now) => {
-        const gap = now - lastFrameTime;
-        lastFrameTime = now;
-        frameCount++;
-        if (gap > maxFrameGap) maxFrameGap = gap;
-        if (gap >= 50) longFrames++;
-        if (now - startTime < DURATION_MS && isHeatScanning) {
-            rafId = origRafNow.call(window, tick);
-        }
-    };
-    rafId = origRafNow.call(window, tick);
-
-    origSetTimeoutNow(() => {
-        isHeatScanning = false;
-        if (rafId) cancelAnimationFrame(rafId);
-        try { observer.disconnect(); } catch (_) {}
-        // 立刻还原临时采样钩子
-        onNoopBlockedTrace = null;
-        try {
-            Element.prototype.setAttribute = origSetAttrNow;
-            DOMTokenList.prototype.add = origClassAddNow;
-            DOMTokenList.prototype.remove = origClassRemoveNow;
-            Node.prototype.appendChild = origAppendNow;
-            window.setTimeout = origSetTimeoutNow;
-            if (typeof origRafNow === 'function') window.requestAnimationFrame = origRafNow;
-            if (tauriInt && origTauriInvoke) tauriInt.invoke = origTauriInvoke;
-        } catch (_) {}
-
-        if (btnEl) {
-            btnEl.disabled = false;
-            btnEl.textContent = origBtnText;
-        }
-
-        const elapsedSec = Math.max(0.5, (performance.now() - startTime) / 1000);
-        const avgFps = Math.round(frameCount / elapsedSec);
-
-        const newReqs = [];
-        try {
-            const allRes = performance.getEntriesByType('resource');
-            for (let i = resStartCount; i < allRes.length; i++) {
-                const entry = allRes[i];
-                if (!entry || !entry.name) continue;
-                try {
-                    const u = new URL(entry.name, location.href);
-                    newReqs.push(u.pathname);
-                } catch (_) {
-                    newReqs.push(String(entry.name).slice(0, 60));
-                }
-            }
-        } catch (_) {}
-
-        const reqCounts = new Map();
-        for (const p of newReqs) {
-            reqCounts.set(p, (reqCounts.get(p) || 0) + 1);
-        }
-        const topReqs = Array.from(reqCounts.entries())
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 5);
-
-        let runningAnims = 0;
-        let infiniteAnims = 0;
-        try {
-            if (typeof document.getAnimations === 'function') {
-                for (const a of document.getAnimations()) {
-                    if (a.playState === 'running') {
-                        runningAnims++;
-                        const timing = a.effect?.getComputedTiming?.();
-                        if (timing && timing.iterations === Infinity) {
-                            infiniteAnims++;
-                        }
-                    }
-                }
-            }
-        } catch (_) {}
-
-        const iframeInfo = summarizeActiveIframes();
-        const canvases = document.querySelectorAll('canvas').length;
-        const topMutators = Array.from(exactHits.entries())
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 8);
-        const topCallers = Array.from(callerHits.entries())
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 6);
-
-        const slowTaskMap = new Map();
-        for (const t of slowTasks) {
-            const cur = slowTaskMap.get(t.src) || { count: 0, maxMs: 0 };
-            cur.count++;
-            if (t.ms > cur.maxMs) cur.maxMs = t.ms;
-            slowTaskMap.set(t.src, cur);
-        }
-        const topSlowTasks = Array.from(slowTaskMap.entries())
-            .sort((a, b) => b[1].maxMs - a[1].maxMs)
-            .slice(0, 5);
-
-        let verdict = '';
-        if (totalMutations >= 30 || newReqs.length >= 4) {
-            verdict = '🔴 <b>判定：存在持续 DOM 改写空转</b>（请看下方“调用源头追踪”与“精准 DOM 异动”）。';
-        } else if (longFrames >= 5) {
-            if (activeIntervals.length === 0 && topSlowTasks.length === 0 && topSlowRafs.length === 0 && ipcTotal === 0) {
-                verdict = '🟣 <b>实锤：所有第三方拓展定时任务与前端调用均为空，但仍稳定出现周期性长帧！</b>发热与卡顿源在 <b>TT 2.5.1 核心预启动循环或 iOS WKWebView/Rust 底层</b>（前端拓展无法拦截）。';
-            } else {
-                verdict = '🟠 <b>判定：DOM 已安静，但主线程存在周期性卡顿长帧</b>（已抓取到下方的 setInterval / Tauri IPC / 慢回调，请直接查看元凶）。';
-            }
-        } else if (infiniteAnims >= 4 || iframeInfo.total >= 2 || canvases >= 2) {
-            verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（无限循环动画或活动 iframe 较多，可点下方暂停无限动画或收起旧楼）。';
-        } else {
-            verdict = '🔵 <b>判定：前端网页十分安静（无空转）</b>。若此时依然秒烫，发热源在 <b>TT 2.5.1 原生层/Rust 后端</b>。';
-        }
-
-        const activeIntervals = Array.from(trackedIntervals.values())
-            .filter((m) => m.hits > 0)
-            .sort((a, b) => (b.totalMs - a.totalMs) || (b.hits - a.hits))
-            .slice(0, 6);
-
-        const intervalHtml = activeIntervals.length > 0
-            ? `<div class="tt-pb-section-title">⏰ 3秒内活跃的 setInterval (${activeIntervals.length} 个)</div><ul class="tt-pb-top-list">${activeIntervals.map((m) => `<li>${escapeHtml(m.src)} [${m.delay}ms]：<b>${m.hits} 次</b>（总 ${m.totalMs.toFixed(1)}ms / 最长 ${m.maxMs.toFixed(1)}ms）</li>`).join('')}</ul>`
-            : '';
-
-        const rafMap = new Map();
-        for (const r of slowRafs) {
-            const cur = rafMap.get(r.src) || { count: 0, maxMs: 0 };
-            cur.count++;
-            if (r.ms > cur.maxMs) cur.maxMs = r.ms;
-            rafMap.set(r.src, cur);
-        }
-        const topSlowRafs = Array.from(rafMap.entries()).sort((a, b) => b[1].maxMs - a[1].maxMs).slice(0, 5);
-        const rafHtml = topSlowRafs.length > 0
-            ? `<div class="tt-pb-section-title">🎞️ 耗时帧回调 rAF (≥15ms)</div><ul class="tt-pb-top-list">${topSlowRafs.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v.count} 次</b>（最长 ${Math.round(v.maxMs)}ms）</li>`).join('')}</ul>`
-            : '';
-
-        const topIpc = Array.from(ipcHits.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
-        const ipcHtml = topIpc.length > 0
-            ? `<div class="tt-pb-section-title">🦀 3秒内 Tauri Rust 后端调用 (${ipcTotal} 次)</div><ul class="tt-pb-top-list">${topIpc.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
-            : '';
-
-        const slowTaskHtml = topSlowTasks.length > 0
-            ? `<div class="tt-pb-section-title">⏱️ 耗时 setTimeout (≥15ms)</div><ul class="tt-pb-top-list">${topSlowTasks.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v.count} 次</b>（最长 ${Math.round(v.maxMs)}ms）</li>`).join('')}</ul>`
-            : '';
-
-        const callerHtml = topCallers.length > 0
-            ? `<div class="tt-pb-section-title">🎯 调用源头追踪 Top ${topCallers.length}</div><ul class="tt-pb-top-list">${topCallers.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
-            : '';
-
-        const mutHtml = topMutators.length > 0
-            ? `<div class="tt-pb-section-title">⚡ 3秒内精准 DOM 异动 Top ${topMutators.length}</div><ul class="tt-pb-top-list">${topMutators.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
-            : '';
-
-        const iframeHtml = iframeInfo.top.length > 0
-            ? `<div class="tt-pb-section-title">🪟 活动 iframe 来源 (${iframeInfo.total} 个)</div><ul class="tt-pb-top-list">${iframeInfo.top.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 个</b></li>`).join('')}</ul>`
-            : '';
-
-        const reqHtml = topReqs.length > 0
-            ? `<div class="tt-pb-section-title">🌐 3秒内静默请求 (${newReqs.length} 次)</div><ul class="tt-pb-top-list">${topReqs.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
-            : '';
-
-        const actionBtns = [];
-        if (infiniteAnims > 0) {
-            actionBtns.push(`<button id="tt_pb_heat_pause_anim" type="button" class="tt-pb-action-btn">暂停无限动画 (${infiniteAnims})</button>`);
-        }
-        actionBtns.push(`<button id="tt_pb_heat_close_box" type="button" class="tt-pb-action-btn${infiniteAnims > 0 ? '' : ' tt-pb-span-2'}">收起体检</button>`);
-
-        box.innerHTML = [
-            `<div>🌡️ <b>3 秒静默发热体检结果</b></div>`,
-            `<div>${verdict}</div>`,
-            `<div class="tt-pb-section-title">📈 核心指标</div>`,
-            `<div>主线程帧率：<b>${avgFps} fps</b> ｜ 卡顿长帧：<b>${longFrames}</b> 次（最长 ${Math.round(maxFrameGap)}ms）</div>`,
-            `<div>DOM 后台异动：<b>${totalMutations}</b> 次 ｜ 静默请求：<b>${newReqs.length}</b> 次</div>`,
-            `<div>已拦截无效空转写入：<b>${noopBlockedTotal - blockedStart}</b> 次（累计 <b>${noopBlockedTotal}</b> 次）</div>`,
-            `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${iframeInfo.total}</b> ｜ Canvas：<b>${canvases}</b></div>`,
-            intervalHtml,
-            ipcHtml,
-            rafHtml,
-            slowTaskHtml,
-            callerHtml,
-            mutHtml,
-            iframeHtml,
-            reqHtml,
-            `<div class="tt-pb-btn-grid" style="margin-top:4px;">${actionBtns.join('')}</div>`,
-        ].join('');
-
-        document.getElementById('tt_pb_heat_pause_anim')?.addEventListener('click', pauseInfiniteAnimationsOnce);
-        document.getElementById('tt_pb_heat_close_box')?.addEventListener('click', () => {
-            box.classList.remove('open');
-        });
-    }, DURATION_MS);
 }
 
 // ----------------------------------------------------------------------------
@@ -1954,7 +1387,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.6.3</span>
+                <span class="tt-pb-env-tag">v2.0.0</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1988,13 +1421,13 @@ function buildSettingsPanel() {
             <div id="tt_pb_regex_audit_box" class="tt-pb-regex-audit-box"></div>
 
             <div class="tt-pb-btn-grid">
-                <button id="tt_pb_btn_heat_scan" type="button" class="tt-pb-action-btn tt-pb-span-2">3秒发热与空转体检</button>
                 <button id="tt_pb_btn_refresh" type="button" class="tt-pb-action-btn">刷新诊断</button>
+                <button id="tt_pb_btn_pause_anim" type="button" class="tt-pb-action-btn">暂停无限动画</button>
                 <button id="tt_pb_btn_regex_audit" type="button" class="tt-pb-action-btn">体检正则</button>
                 <button id="tt_pb_btn_regex_bench" type="button" class="tt-pb-action-btn">正则测速</button>
-                <button id="tt_pb_btn_clean_swipes" type="button" class="tt-pb-action-btn">清理隐藏分支</button>
                 <button id="tt_pb_btn_rescan" type="button" class="tt-pb-action-btn">收起旧楼</button>
                 <button id="tt_pb_btn_expand_all" type="button" class="tt-pb-action-btn">全部展开</button>
+                <button id="tt_pb_btn_clean_swipes" type="button" class="tt-pb-action-btn tt-pb-span-2">清理隐藏分支</button>
             </div>
         </div>
     </div>
@@ -2044,8 +1477,7 @@ function buildSettingsPanel() {
         scheduleScan(50);
     });
 
-    const heatBtn = document.getElementById('tt_pb_btn_heat_scan');
-    heatBtn?.addEventListener('click', () => runHeatDiagnostics(heatBtn));
+    document.getElementById('tt_pb_btn_pause_anim')?.addEventListener('click', pauseInfiniteAnimationsOnce);
     document.getElementById('tt_pb_btn_refresh')?.addEventListener('click', refreshStatsUI);
     document.getElementById('tt_pb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
     document.getElementById('tt_pb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
@@ -2123,7 +1555,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.6.3 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v2.0.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
