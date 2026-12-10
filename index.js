@@ -1203,29 +1203,80 @@ async function cleanHiddenSwipes(btnEl) {
 // ----------------------------------------------------------------------------
 let isHeatScanning = false;
 
-function resolveMutationOwner(node) {
+function describeExactTarget(rec) {
+    const node = rec.target;
     const el = node && node.nodeType === 1 ? node : node?.parentElement;
-    if (!el) return '未知节点';
+    if (!el) return null;
     if (el.closest && el.closest(`#${PANEL_ID}`)) return null; // 忽略本助手面板自身
 
+    const what = rec.type === 'attributes'
+        ? `[改属性:${rec.attributeName || '?'}]`
+        : (rec.type === 'characterData' ? '[改文字]' : '[增删节点]');
+
+    // 如果在拓展设置面板内，标出具体拓展名 + 子元素
     const extCard = el.closest?.('#extensions_settings > *, #extensions_settings2 > *');
-    if (extCard) return `拓展面板: ${extractExtensionLabel(extCard)}`;
-
-    if (el.closest?.('#chat')) {
-        const mes = el.closest('.mes');
-        const mid = mes ? mes.getAttribute('mesid') : '';
-        return mid ? `聊天楼层 (#${mid})` : '聊天区 (#chat)';
+    if (extCard) {
+        return `拓展(${extractExtensionLabel(extCard)}) -> ${describeEl(el)} ${what}`;
     }
 
-    // 定位顶层浮层或主容器
-    let cur = el;
-    while (cur && cur.parentElement && cur.parentElement !== document.body) {
-        cur = cur.parentElement;
+    // 如果在聊天楼层内，标出楼层号 + 具体子元素
+    const mes = el.closest?.('#chat .mes');
+    if (mes) {
+        const mid = mes.getAttribute('mesid') || '?';
+        return `#${mid}楼 -> ${describeEl(el)} ${what}`;
     }
-    if (cur && cur.parentElement === document.body) {
-        return describeEl(cur);
+
+    // 否则定位所属主区域 + 具体被修改的叶子/父元素，不再笼统归到 #sheld 或 #top-settings-holder
+    let zone = '';
+    if (el.closest?.('#top-settings-holder')) zone = '顶栏';
+    else if (el.closest?.('#sheld')) zone = '主区';
+    const selfDesc = describeEl(el);
+    return zone ? `${zone} -> ${selfDesc} ${what}` : `${selfDesc} ${what}`;
+}
+
+function summarizeActiveIframes() {
+    const list = Array.from(document.querySelectorAll('iframe:not(.tt-pb-iframe-collapsed)'));
+    const counts = new Map();
+    for (const f of list) {
+        let loc = '页面外部/全局脚本';
+        if (f.closest?.('#chat')) {
+            const mes = f.closest('.mes');
+            loc = mes ? `聊天#${mes.getAttribute('mesid') || '?'}楼` : '聊天区';
+        } else if (f.closest?.('#top-settings-holder')) {
+            loc = '顶栏抽屉';
+        }
+        const idHint = f.id ? `#${f.id.slice(0, 20)}` : (f.className && typeof f.className === 'string' && f.className.trim() ? `.${f.className.trim().split(/\s+/)[0].slice(0, 20)}` : (f.name ? `[name=${f.name.slice(0, 18)}]` : '匿名iframe'));
+        const key = `${loc} (${idHint})`;
+        counts.set(key, (counts.get(key) || 0) + 1);
     }
-    return describeEl(el);
+    return {
+        total: list.length,
+        top: Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6),
+    };
+}
+
+function pauseInfiniteAnimationsOnce() {
+    let paused = 0;
+    try {
+        if (typeof document.getAnimations === 'function') {
+            for (const a of document.getAnimations()) {
+                if (a.playState !== 'running') continue;
+                const timing = a.effect?.getComputedTiming?.();
+                // 仅暂停无限循环动画，绝不碰单次淡入/展开动画
+                if (timing && timing.iterations === Infinity) {
+                    a.pause();
+                    paused++;
+                }
+            }
+        }
+    } catch (_) {}
+    if (window.toastr) {
+        if (paused > 0) {
+            window.toastr.success(`已暂停当前 ${paused} 个无限循环动画（不影响折叠栏展开）。`);
+        } else {
+            window.toastr.info('当前没有正在运行的无限循环动画。');
+        }
+    }
 }
 
 function runHeatDiagnostics(btnEl) {
@@ -1237,33 +1288,31 @@ function runHeatDiagnostics(btnEl) {
     }
 
     isHeatScanning = true;
-    const origBtnText = btnEl ? btnEl.textContent : '3秒发热体检';
+    const origBtnText = btnEl ? btnEl.textContent : '3秒发热与空转体检';
     if (btnEl) {
         btnEl.disabled = true;
         btnEl.textContent = '检测中 (3s)...';
     }
 
     box.classList.add('open');
-    box.innerHTML = '<div>🌡️ <b>正在静默体检 3 秒，请先不要滑动或点击屏幕...</b></div><div class="tt-pb-hint">正在监测：主线程帧率、DOM 后台异动、静默网络请求、GPU 持续动画与活动 iframe。</div>';
+    box.innerHTML = '<div>🌡️ <b>正在静默体检 3 秒，请先不要滑动或点击屏幕...</b></div><div class="tt-pb-hint">正在精准追踪：被频繁修改的具体元素与属性、主线程帧率、无限循环动画与活动 iframe 来源。</div>';
 
     const DURATION_MS = 3000;
     const startTime = performance.now();
 
-    // 1. 记录初始网络资源条目数
     let resStartCount = 0;
     try {
         resStartCount = performance.getEntriesByType('resource').length;
     } catch (_) {}
 
-    // 2. 临时监听 DOM 异动（3 秒后立刻断开）
     let totalMutations = 0;
-    const ownerHits = new Map();
+    const exactHits = new Map();
     const observer = new MutationObserver((records) => {
         for (const rec of records) {
-            const owner = resolveMutationOwner(rec.target);
-            if (!owner) continue;
+            const label = describeExactTarget(rec);
+            if (!label) continue;
             totalMutations++;
-            ownerHits.set(owner, (ownerHits.get(owner) || 0) + 1);
+            exactHits.set(label, (exactHits.get(label) || 0) + 1);
         }
     });
     try {
@@ -1275,7 +1324,6 @@ function runHeatDiagnostics(btnEl) {
         });
     } catch (_) {}
 
-    // 3. 监测空闲帧率与长帧 (>50ms)
     let frameCount = 0;
     let longFrames = 0;
     let maxFrameGap = 0;
@@ -1306,7 +1354,6 @@ function runHeatDiagnostics(btnEl) {
         const elapsedSec = Math.max(0.5, (performance.now() - startTime) / 1000);
         const avgFps = Math.round(frameCount / elapsedSec);
 
-        // 统计 3 秒内新增的静默网络请求
         const newReqs = [];
         try {
             const allRes = performance.getEntriesByType('resource');
@@ -1330,13 +1377,11 @@ function runHeatDiagnostics(btnEl) {
             .sort((a, b) => b[1] - a[1])
             .slice(0, 5);
 
-        // 扫描 GPU 持续动画与重型元素
         let runningAnims = 0;
         let infiniteAnims = 0;
         try {
             if (typeof document.getAnimations === 'function') {
-                const anims = document.getAnimations();
-                for (const a of anims) {
+                for (const a of document.getAnimations()) {
                     if (a.playState === 'running') {
                         runningAnims++;
                         const timing = a.effect?.getComputedTiming?.();
@@ -1348,29 +1393,38 @@ function runHeatDiagnostics(btnEl) {
             }
         } catch (_) {}
 
-        const activeIframes = document.querySelectorAll('iframe:not(.tt-pb-iframe-collapsed)').length;
+        const iframeInfo = summarizeActiveIframes();
         const canvases = document.querySelectorAll('canvas').length;
-        const topMutators = Array.from(ownerHits.entries())
+        const topMutators = Array.from(exactHits.entries())
             .sort((a, b) => b[1] - a[1])
-            .slice(0, 5);
+            .slice(0, 8);
 
-        // 综合研判发热源
         let verdict = '';
         if (totalMutations >= 30 || longFrames >= 5 || newReqs.length >= 4) {
-            verdict = '🔴 <b>判定：存在前台插件/脚本静默空转</b>（即使不操作也在持续改 DOM 或发请求，请优先排查下方排行靠前的对象）。';
-        } else if (infiniteAnims >= 4 || activeIframes >= 2 || canvases >= 2) {
-            verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（循环动画/活动 iframe/画布较多，可尝试开启「温和 GPU 降温」或收起旧楼 iframe）。';
+            verdict = '🔴 <b>判定：存在前台插件/脚本静默空转</b>（已精准标出下方被高频改动的具体元素和属性，可直接定位对应脚本）。';
+        } else if (infiniteAnims >= 4 || iframeInfo.total >= 2 || canvases >= 2) {
+            verdict = '🟡 <b>判定：存在较高 GPU 持续渲染负载</b>（无限循环动画或活动 iframe 较多，可点下方暂停无限循环动画或收起旧楼）。';
         } else {
-            verdict = '🔵 <b>判定：前端网页十分安静（无插件空转）</b>。若此时机身依然很快发烫，发热源大概率在 <b>TT 2.5.1 的 Rust 原生后端或 iOS WKWebView 底层</b>，前端拓展无法拦截，建议反馈官方或暂回 2.3.0。';
+            verdict = '🔵 <b>判定：前端网页十分安静（无插件空转）</b>。若此时依然秒烫，发热源在 <b>TT 2.5.1 原生层/Rust 后端</b>。';
         }
 
         const mutHtml = topMutators.length > 0
-            ? `<div class="tt-pb-section-title">⚡ 3秒内 DOM 异动大户</div><ul class="tt-pb-top-list">${topMutators.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
+            ? `<div class="tt-pb-section-title">⚡ 3秒内精准 DOM 异动 Top ${topMutators.length}</div><ul class="tt-pb-top-list">${topMutators.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
+            : '';
+
+        const iframeHtml = iframeInfo.top.length > 0
+            ? `<div class="tt-pb-section-title">🪟 活动 iframe 来源 (${iframeInfo.total} 个)</div><ul class="tt-pb-top-list">${iframeInfo.top.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 个</b></li>`).join('')}</ul>`
             : '';
 
         const reqHtml = topReqs.length > 0
             ? `<div class="tt-pb-section-title">🌐 3秒内静默请求 (${newReqs.length} 次)</div><ul class="tt-pb-top-list">${topReqs.map(([k, v]) => `<li>${escapeHtml(k)}：<b>${v} 次</b></li>`).join('')}</ul>`
             : '';
+
+        const actionBtns = [];
+        if (infiniteAnims > 0) {
+            actionBtns.push(`<button id="tt_pb_heat_pause_anim" type="button" class="tt-pb-action-btn">暂停无限动画 (${infiniteAnims})</button>`);
+        }
+        actionBtns.push(`<button id="tt_pb_heat_close_box" type="button" class="tt-pb-action-btn${infiniteAnims > 0 ? '' : ' tt-pb-span-2'}">收起体检</button>`);
 
         box.innerHTML = [
             `<div>🌡️ <b>3 秒静默发热体检结果</b></div>`,
@@ -1378,12 +1432,14 @@ function runHeatDiagnostics(btnEl) {
             `<div class="tt-pb-section-title">📈 核心指标</div>`,
             `<div>主线程帧率：<b>${avgFps} fps</b> ｜ 卡顿长帧：<b>${longFrames}</b> 次（最长 ${Math.round(maxFrameGap)}ms）</div>`,
             `<div>DOM 后台异动：<b>${totalMutations}</b> 次 ｜ 静默请求：<b>${newReqs.length}</b> 次</div>`,
-            `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${activeIframes}</b> ｜ Canvas：<b>${canvases}</b></div>`,
+            `<div>运行中动画：<b>${runningAnims}</b>（无限循环 <b>${infiniteAnims}</b>）｜ 活动 iframe：<b>${iframeInfo.total}</b> ｜ Canvas：<b>${canvases}</b></div>`,
             mutHtml,
+            iframeHtml,
             reqHtml,
-            `<button id="tt_pb_heat_close_box" type="button" class="tt-pb-action-btn" style="margin-top:4px;">收起体检</button>`,
+            `<div class="tt-pb-btn-grid" style="margin-top:4px;">${actionBtns.join('')}</div>`,
         ].join('');
 
+        document.getElementById('tt_pb_heat_pause_anim')?.addEventListener('click', pauseInfiniteAnimationsOnce);
         document.getElementById('tt_pb_heat_close_box')?.addEventListener('click', () => {
             box.classList.remove('open');
         });
@@ -1424,7 +1480,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v1.5.0</span>
+                <span class="tt-pb-env-tag">v1.5.1</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1591,7 +1647,7 @@ async function init() {
         scheduleScan(700);
     }
 
-    console.log(`[TT-Perf-Booster] v1.5.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v1.5.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
