@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TT Perf Booster v2.1.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
+   TT Perf Booster v2.2.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
@@ -33,6 +33,17 @@ body.tt-pb-gpu-cool #bg_custom {
 
 body.tt-pb-gpu-cool #chat .mes,
 body.tt-pb-gpu-cool #chat .mes_block {
+    box-shadow: none !important;
+}
+
+
+/* 0.6 屏外楼层毛玻璃与阴影自动减负（仅作用于已滚出视口外的单条 .mes，零通配符 *、不改高度不毁钉底） */
+#chat .mes.tt-pb-offscreen,
+#chat .mes.tt-pb-offscreen > .mes_block,
+#chat .mes.tt-pb-offscreen > .mes_block > .mes_text,
+#chat .mes.tt-pb-offscreen > .mesAvatarWrapper > .avatar {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     box-shadow: none !important;
 }
 

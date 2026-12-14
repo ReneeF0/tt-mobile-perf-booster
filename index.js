@@ -6,6 +6,7 @@ const DEFAULT_SETTINGS = {
     drawerInstantScroll: true,
     noopDomGuard: true,
     gentleGpuCool: false,
+    offscreenFloorCool: true,
     flushSaveOnHide: true,
     wakeLockOnGen: true,
     collapseOldIframes: true,
@@ -91,6 +92,7 @@ function applyBodyClasses() {
     document.body.classList.toggle('tt-pb-drawer-fast', active && !!cfg.drawerInstantScroll);
     document.body.classList.toggle('tt-pb-gpu-cool', active && !!cfg.gentleGpuCool);
     syncNoopGuardState();
+    syncOffscreenFloorCool();
 }
 
 // ----------------------------------------------------------------------------
@@ -205,6 +207,101 @@ function installNoopDomGuard() {
                     }
                 }
                 return origRemove.apply(this, tokens);
+            };
+        }
+    } catch (_) {}
+
+    // 补强防「白写」1：拦截向单文本节点元素（如 <style>、标题、计数器、音乐卡标签）重复写入相同 textContent
+    try {
+        const tcDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+        if (tcDesc && tcDesc.configurable && typeof tcDesc.set === 'function') {
+            Object.defineProperty(Node.prototype, 'textContent', {
+                configurable: true,
+                enumerable: tcDesc.enumerable,
+                get: tcDesc.get,
+                set(val) {
+                    if (noopGuardActive && this.nodeType === 1) {
+                        const tag = this.tagName;
+                        if (tag !== 'TEXTAREA' && tag !== 'INPUT' && tag !== 'SCRIPT' && !this.isContentEditable) {
+                            const strVal = val == null ? '' : String(val);
+                            const len = this.childNodes.length;
+                            if (
+                                (strVal === '' && len === 0)
+                                || (len === 1 && this.firstChild && this.firstChild.nodeType === 3 && this.firstChild.nodeValue === strVal)
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                    tcDesc.set.call(this, val);
+                },
+            });
+        }
+    } catch (_) {}
+
+    // 补强防「白写」2：拦截向轻量卡片/状态容器重复写入一模一样的 innerHTML（流式生成与表单/媒体节点自动放行）
+    try {
+        const htmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+        const SKIP_INNER_HTML_RE = /<(?:input|textarea|select|iframe|audio|video|canvas|script)\b/i;
+        if (htmlDesc && htmlDesc.configurable && typeof htmlDesc.get === 'function' && typeof htmlDesc.set === 'function') {
+            Object.defineProperty(Element.prototype, 'innerHTML', {
+                configurable: true,
+                enumerable: htmlDesc.enumerable,
+                get: htmlDesc.get,
+                set(val) {
+                    if (
+                        noopGuardActive
+                        && !isGenerating
+                        && typeof val === 'string'
+                        && val.length <= 8192
+                        && this.childElementCount <= 30
+                        && this.id !== 'chat'
+                        && !this.isContentEditable
+                        && !(this.classList && this.classList.contains('mes_text'))
+                        && !SKIP_INNER_HTML_RE.test(val)
+                    ) {
+                        try {
+                            if (htmlDesc.get.call(this) === val) {
+                                return;
+                            }
+                        } catch (_) {}
+                    }
+                    htmlDesc.set.call(this, val);
+                },
+            });
+        }
+    } catch (_) {}
+
+    // 补强防「白写」3：拦截向行内样式/CSS 变量重复写入相同值或移除不存在的属性
+    try {
+        const origSetProp = CSSStyleDeclaration.prototype.setProperty;
+        if (typeof origSetProp === 'function') {
+            CSSStyleDeclaration.prototype.setProperty = function (prop, value, priority) {
+                if (noopGuardActive && typeof prop === 'string') {
+                    const strVal = value == null ? '' : String(value).trim();
+                    const prio = priority == null ? '' : String(priority).trim();
+                    if (strVal !== '') {
+                        try {
+                            if (this.getPropertyValue(prop).trim() === strVal && this.getPropertyPriority(prop) === prio) {
+                                return;
+                            }
+                        } catch (_) {}
+                    }
+                }
+                return origSetProp.call(this, prop, value, priority);
+            };
+        }
+        const origRemProp = CSSStyleDeclaration.prototype.removeProperty;
+        if (typeof origRemProp === 'function') {
+            CSSStyleDeclaration.prototype.removeProperty = function (prop) {
+                if (noopGuardActive && typeof prop === 'string') {
+                    try {
+                        if (this.getPropertyValue(prop) === '') {
+                            return '';
+                        }
+                    } catch (_) {}
+                }
+                return origRemProp.call(this, prop);
             };
         }
     } catch (_) {}
@@ -534,6 +631,7 @@ function scanOldMessages() {
     const chatEl = document.getElementById('chat');
     if (!chatEl) return;
 
+    syncOffscreenFloorCool();
     if (!cfg.enabled || (!cfg.collapseOldIframes && !cfg.collapseOldHtml)) {
         restoreAllCollapsed(chatEl);
         return;
@@ -584,13 +682,16 @@ export async function registerChatSurface() {
             id: `${MODULE_NAME}/block-folder`,
             protocolVersion: api.protocolVersion,
             didCommitContent({ content, mesid }) {
+                const mesEl = content?.closest?.('.mes') || null;
                 try {
                     processSingleMessageBlocks(content, Number(mesid));
+                    observeFloorForCool(mesEl);
                 } catch (err) {
                     console.warn('[TT-Perf-Booster] didCommitContent warning:', err);
                 }
                 return () => {
                     try {
+                        unobserveFloorForCool(mesEl);
                         restoreAllCollapsed(content);
                     } catch (_) {}
                 };
@@ -631,6 +732,7 @@ function onGenerationEnd() {
     // 生成结束后立即兜底落盘一次，防止刚生成完立刻切后台丢最新一条
     setTimeout(() => flushSaveIfDirty(true), 120);
     scheduleScan(750);
+    setTimeout(syncOffscreenFloorCool, 800);
 }
 
 
@@ -1336,27 +1438,237 @@ async function cleanHiddenSwipes(btnEl) {
 
 
 // ----------------------------------------------------------------------------
-// 模块 E：手动暂停无限循环动画（仅点击时生效，绝不自动干预渲染或折叠栏动画）
+// 模块 E：手动暂停无限循环动画（CSS/Web 动画 + SVG 内置矢量动画）
+//         & 屏外楼层毛玻璃/动画自动减负（原生 IntersectionObserver，零定时器）
 // ----------------------------------------------------------------------------
-function pauseInfiniteAnimationsOnce() {
-    let paused = 0;
+const SVG_SMIL_SELECTOR = 'animate, animateTransform, animateMotion, set';
+const OFFSCREEN_CLASS = 'tt-pb-offscreen';
+const OFFSCREEN_MARGIN = '350px 0px 350px 0px';
+
+let offscreenObserver = null;
+const observedCoolFloors = new WeakSet();
+const offscreenPausedAnims = new WeakMap();
+const offscreenPausedSvgs = new WeakMap();
+const manuallyPausedSvgs = new WeakSet();
+
+function hasSvgSmilAnimation(svg) {
+    if (!svg || typeof svg.pauseAnimations !== 'function') return false;
     try {
-        if (typeof document.getAnimations === 'function') {
-            for (const a of document.getAnimations()) {
+        return Boolean(svg.querySelector(SVG_SMIL_SELECTOR));
+    } catch (_) {
+        return false;
+    }
+}
+
+function coolOffscreenFloor(mes) {
+    if (!mes || !mes.isConnected) return;
+    const chatEl = document.getElementById('chat');
+    // 始终保留最新一条消息完整渲染，避免触碰正在流式输出或底部的楼层
+    if (chatEl && mes === chatEl.lastElementChild) return;
+
+    mes.classList.add(OFFSCREEN_CLASS);
+
+    // 暂停该屏外楼层内正在运行的无限循环 CSS/Web 动画
+    try {
+        if (typeof mes.getAnimations === 'function') {
+            let animSet = offscreenPausedAnims.get(mes);
+            const anims = mes.getAnimations({ subtree: true });
+            for (let i = 0; i < anims.length; i++) {
+                const a = anims[i];
                 if (a.playState !== 'running') continue;
                 const timing = a.effect?.getComputedTiming?.();
                 if (timing && timing.iterations === Infinity) {
                     a.pause();
-                    paused++;
+                    if (!animSet) {
+                        animSet = new Set();
+                        offscreenPausedAnims.set(mes, animSet);
+                    }
+                    animSet.add(a);
                 }
             }
         }
     } catch (_) {}
+
+    // 暂停该屏外楼层内含 SMIL 动效的 <svg>
+    try {
+        const svgs = mes.querySelectorAll('svg');
+        if (svgs.length > 0) {
+            let svgSet = offscreenPausedSvgs.get(mes);
+            for (let i = 0; i < svgs.length; i++) {
+                const svg = svgs[i];
+                if (manuallyPausedSvgs.has(svg)) continue;
+                if (!hasSvgSmilAnimation(svg)) continue;
+                if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
+                svg.pauseAnimations();
+                if (!svgSet) {
+                    svgSet = new Set();
+                    offscreenPausedSvgs.set(mes, svgSet);
+                }
+                svgSet.add(svg);
+            }
+        }
+    } catch (_) {}
+}
+
+function wakeOnscreenFloor(mes) {
+    if (!mes) return;
+    mes.classList.remove(OFFSCREEN_CLASS);
+
+    const animSet = offscreenPausedAnims.get(mes);
+    if (animSet) {
+        for (const a of animSet) {
+            try {
+                if (a.playState === 'paused') a.play();
+            } catch (_) {}
+        }
+        animSet.clear();
+        offscreenPausedAnims.delete(mes);
+    }
+
+    const svgSet = offscreenPausedSvgs.get(mes);
+    if (svgSet) {
+        for (const svg of svgSet) {
+            if (manuallyPausedSvgs.has(svg)) continue;
+            try {
+                if (svg.isConnected && typeof svg.unpauseAnimations === 'function') {
+                    svg.unpauseAnimations();
+                }
+            } catch (_) {}
+        }
+        svgSet.clear();
+        offscreenPausedSvgs.delete(mes);
+    }
+}
+
+function ensureOffscreenObserver() {
+    if (offscreenObserver || typeof IntersectionObserver !== 'function') return offscreenObserver;
+    offscreenObserver = new IntersectionObserver((entries) => {
+        const cfg = getSettings();
+        const active = Boolean(cfg.enabled && cfg.offscreenFloorCool);
+        for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            const mes = entry.target;
+            if (!active || entry.isIntersecting) {
+                wakeOnscreenFloor(mes);
+            } else {
+                coolOffscreenFloor(mes);
+            }
+        }
+    }, {
+        root: null,
+        rootMargin: OFFSCREEN_MARGIN,
+        threshold: 0,
+    });
+    return offscreenObserver;
+}
+
+function observeFloorForCool(mes) {
+    if (!mes || mes.nodeType !== 1) return;
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.offscreenFloorCool) {
+        wakeOnscreenFloor(mes);
+        return;
+    }
+    const obs = ensureOffscreenObserver();
+    if (!obs || observedCoolFloors.has(mes)) return;
+    observedCoolFloors.add(mes);
+    obs.observe(mes);
+}
+
+function unobserveFloorForCool(mes) {
+    if (!mes) return;
+    if (offscreenObserver) {
+        try { offscreenObserver.unobserve(mes); } catch (_) {}
+    }
+    observedCoolFloors.delete(mes);
+    wakeOnscreenFloor(mes);
+}
+
+function teardownOffscreenCool() {
+    if (offscreenObserver) {
+        try { offscreenObserver.disconnect(); } catch (_) {}
+        offscreenObserver = null;
+    }
+    document.querySelectorAll(`#chat .mes.${OFFSCREEN_CLASS}`).forEach((mes) => {
+        wakeOnscreenFloor(mes);
+    });
+    document.querySelectorAll('#chat .mes').forEach((mes) => {
+        observedCoolFloors.delete(mes);
+        wakeOnscreenFloor(mes);
+    });
+}
+
+function syncOffscreenFloorCool() {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.offscreenFloorCool) {
+        teardownOffscreenCool();
+        return;
+    }
+    const obs = ensureOffscreenObserver();
+    if (!obs) return;
+    const chatEl = document.getElementById('chat');
+    if (!chatEl) return;
+    const messages = chatEl.querySelectorAll('.mes');
+    for (let i = 0; i < messages.length; i++) {
+        const mes = messages[i];
+        if (i === messages.length - 1) {
+            wakeOnscreenFloor(mes);
+        }
+        if (!observedCoolFloors.has(mes)) {
+            observedCoolFloors.add(mes);
+            obs.observe(mes);
+        }
+    }
+}
+
+function pauseInfiniteAnimationsOnce() {
+    let pausedCss = 0;
+    let pausedSvg = 0;
+
+    // 1. 暂停所有运行中的无限循环 CSS/Web 动画
+    try {
+        if (typeof document.getAnimations === 'function') {
+            const allAnims = document.getAnimations();
+            for (let i = 0; i < allAnims.length; i++) {
+                const a = allAnims[i];
+                if (a.playState !== 'running') continue;
+                const timing = a.effect?.getComputedTiming?.();
+                if (timing && timing.iterations === Infinity) {
+                    a.pause();
+                    pausedCss++;
+                }
+            }
+        }
+    } catch (_) {}
+
+    // 2. 暂停所有含 SMIL 动效的 <svg> 矢量动画
+    try {
+        const svgs = document.querySelectorAll('svg');
+        for (let i = 0; i < svgs.length; i++) {
+            const svg = svgs[i];
+            if (!hasSvgSmilAnimation(svg)) continue;
+            manuallyPausedSvgs.add(svg);
+            if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
+            svg.pauseAnimations();
+            pausedSvg++;
+        }
+    } catch (_) {}
+
+    // 3. 清除已记录的屏外自动暂停映射，防止滚回屏幕时把用户手动暂停的无限动画重新恢复
+    document.querySelectorAll('#chat .mes').forEach((mes) => {
+        offscreenPausedAnims.delete(mes);
+        offscreenPausedSvgs.delete(mes);
+    });
+
     if (window.toastr) {
-        if (paused > 0) {
-            window.toastr.success(`已暂停当前 ${paused} 个无限循环动画。`);
+        if (pausedCss > 0 && pausedSvg > 0) {
+            window.toastr.success(`已暂停 ${pausedCss} 个无限循环动画与 ${pausedSvg} 个 SVG 矢量动画。`);
+        } else if (pausedCss > 0) {
+            window.toastr.success(`已暂停当前 ${pausedCss} 个无限循环动画。`);
+        } else if (pausedSvg > 0) {
+            window.toastr.success(`已暂停当前 ${pausedSvg} 个 SVG 矢量动画。`);
         } else {
-            window.toastr.info('当前没有正在运行的无限循环动画。');
+            window.toastr.info('当前没有正在运行的无限循环或 SVG 动画。');
         }
     }
 }
@@ -1489,7 +1801,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.1.0</span>
+                <span class="tt-pb-env-tag">v2.2.0</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1498,6 +1810,7 @@ function buildSettingsPanel() {
                 ${toggleRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
                 ${toggleRow('tt_pb_noop_guard', '防插件空转拦截', cfg.noopDomGuard)}
                 ${toggleRow('tt_pb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
+                ${toggleRow('tt_pb_offscreen_cool', '屏外楼层毛玻璃与动画减负', cfg.offscreenFloorCool)}
                 ${toggleRow('tt_pb_flush_save', '切后台秒存防丢消息', cfg.flushSaveOnHide)}
                 ${toggleRow('tt_pb_wake_lock', '生成期防息屏', cfg.wakeLockOnGen)}
                 ${toggleRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
@@ -1573,6 +1886,7 @@ function buildSettingsPanel() {
     bindCheckbox('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
     bindCheckbox('tt_pb_noop_guard', 'noopDomGuard', applyBodyClasses);
     bindCheckbox('tt_pb_gpu_cool', 'gentleGpuCool', applyBodyClasses);
+    bindCheckbox('tt_pb_offscreen_cool', 'offscreenFloorCool', syncOffscreenFloorCool);
     bindCheckbox('tt_pb_flush_save', 'flushSaveOnHide', () => {
         if (!getSettings().flushSaveOnHide) clearChatDirty();
     });
@@ -1650,8 +1964,16 @@ async function init() {
                     scheduleScan(300);
                 });
             }
-        } else if (event_types.CHAT_CHANGED) {
-            eventSource.on(event_types.CHAT_CHANGED, resetGenerationState);
+        } else {
+            if (event_types.CHAT_CHANGED) {
+                eventSource.on(event_types.CHAT_CHANGED, () => {
+                    resetGenerationState();
+                    setTimeout(syncOffscreenFloorCool, 250);
+                });
+            }
+            if (event_types.CHAT_LOADED) {
+                eventSource.on(event_types.CHAT_LOADED, () => setTimeout(syncOffscreenFloorCool, 250));
+            }
         }
 
         if (event_types.GENERATION_STARTED) {
@@ -1689,9 +2011,11 @@ async function init() {
 
     if (!env.isBoundedSurface) {
         scheduleScan(700);
+    } else {
+        setTimeout(syncOffscreenFloorCool, 700);
     }
 
-    console.log(`[TT-Perf-Booster] v2.1.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v2.2.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
