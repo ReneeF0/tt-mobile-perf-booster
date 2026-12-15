@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TT Perf Booster v2.2.1 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
+   TT Perf Booster v2.2.2 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
@@ -226,55 +226,25 @@ body.tt-pb-gpu-cool #chat .mes_block {
     min-width: 0;
 }
 
-/* 极简纯 CSS 开关胶囊 */
-.tt-pb-switch {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
+/* 主题自适应原生开关（绝不用 opacity:0 或空 span 假滑块，防止美化主题把开关隐藏） */
+.tt-pb-checkbox {
     flex-shrink: 0;
-    width: 36px;
-    height: 20px;
-}
-
-.tt-pb-switch input {
-    position: absolute;
-    opacity: 0;
-    width: 100%;
-    height: 100%;
-    margin: 0;
+    margin: 0 !important;
     cursor: pointer;
-    z-index: 2;
+    accent-color: #3b82f6;
 }
 
-.tt-pb-slider {
-    position: relative;
-    width: 36px;
-    height: 20px;
-    border-radius: 999px;
-    background: rgba(150, 150, 150, 0.32);
-    border: 1px solid rgba(150, 150, 150, 0.28);
-    box-sizing: border-box;
-    pointer-events: none;
+/* 屏外/手动暂停的装饰性画布与定位高亮（纯 outline，零回流） */
+.tt-pb-canvas-paused {
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
 }
 
-.tt-pb-slider::after {
-    content: '';
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: #ffffff;
-}
-
-.tt-pb-switch input:checked + .tt-pb-slider {
-    background: rgba(59, 130, 246, 0.85);
-    border-color: rgba(59, 130, 246, 0.9);
-}
-
-.tt-pb-switch input:checked + .tt-pb-slider::after {
-    left: 18px;
+.tt-pb-locate-flash {
+    outline: 2px dashed #3b82f6 !important;
+    outline-offset: 2px !important;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25) !important;
 }
 
 .tt-pb-num-input {
@@ -309,23 +279,39 @@ body.tt-pb-gpu-cool #chat .mes_block {
     gap: 6px;
 }
 
-.tt-pb-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    border: 1px solid rgba(150, 150, 150, 0.3);
-    background: rgba(128, 128, 128, 0.08);
-    font-size: 0.84em;
-    cursor: pointer;
+.tt-pb-chip {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 3px !important;
+    width: auto !important;
+    min-width: 0 !important;
+    height: auto !important;
+    min-height: 24px !important;
+    padding: 2px 9px !important;
+    margin: 0 !important;
+    border-radius: 999px !important;
+    border: 1px solid rgba(150, 150, 150, 0.34) !important;
+    background: rgba(128, 128, 128, 0.08) !important;
+    color: inherit !important;
+    font-size: 0.82em !important;
+    line-height: 1.3 !important;
+    opacity: 0.62;
+    cursor: pointer !important;
     user-select: none;
+    white-space: nowrap !important;
+    box-sizing: border-box !important;
 }
 
-.tt-pb-pill input {
-    margin: 0 !important;
-    width: 13px;
-    height: 13px;
+.tt-pb-chip.active {
+    opacity: 1;
+    border-color: rgba(59, 130, 246, 0.78) !important;
+    background: rgba(59, 130, 246, 0.16) !important;
+    font-weight: 600 !important;
+}
+
+.tt-pb-chip:active {
+    opacity: 0.5;
 }
 
 .tt-pb-stats-card {
@@ -395,11 +381,6 @@ body.tt-pb-gpu-cool #chat .mes_block {
 
 .tt-pb-action-btn.tt-pb-span-2 {
     grid-column: span 2;
-}
-
-.tt-pb-action-btn.tt-pb-btn-active {
-    border-color: rgba(59, 130, 246, 0.72) !important;
-    background: rgba(59, 130, 246, 0.16) !important;
 }
 
 .tt-pb-regex-audit-box {
@@ -473,4 +454,105 @@ body.tt-pb-gpu-cool #chat .mes_block {
     font-size: 0.82em;
     opacity: 0.72;
     line-height: 1.4;
+}
+
+.tt-pb-anim-box {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.07);
+    border: 1px solid rgba(150, 150, 150, 0.24);
+    font-size: 0.84em;
+    line-height: 1.5;
+}
+
+.tt-pb-anim-box.open {
+    display: flex;
+}
+
+.tt-pb-anim-list {
+    max-height: 230px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 3px;
+}
+
+.tt-pb-anim-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(128, 128, 128, 0.09);
+}
+
+.tt-pb-anim-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+    gap: 2px;
+}
+
+.tt-pb-anim-title {
+    font-size: 0.94em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tt-pb-anim-sub {
+    font-family: monospace;
+    font-size: 0.82em;
+    opacity: 0.68;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tt-pb-anim-ops {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+}
+
+.tt-pb-mini-btn {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    width: auto !important;
+    min-width: 0 !important;
+    height: auto !important;
+    min-height: 24px !important;
+    padding: 2px 8px !important;
+    margin: 0 !important;
+    border-radius: 6px !important;
+    border: 1px solid rgba(150, 150, 150, 0.36) !important;
+    background: transparent !important;
+    color: inherit !important;
+    font-size: 0.82em !important;
+    line-height: 1.25 !important;
+    white-space: nowrap !important;
+    cursor: pointer !important;
+    box-sizing: border-box !important;
+}
+
+.tt-pb-mini-btn.paused {
+    border-color: rgba(59, 130, 246, 0.78) !important;
+    background: rgba(59, 130, 246, 0.16) !important;
+}
+
+.tt-pb-mini-btn:active {
+    opacity: 0.55;
+}
+
+.tt-pb-action-btn.tt-pb-btn-active {
+    border-color: rgba(59, 130, 246, 0.72) !important;
+    background: rgba(59, 130, 246, 0.16) !important;
 }
