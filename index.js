@@ -687,7 +687,7 @@ export async function registerChatSurface() {
                     processSingleMessageBlocks(content, Number(mesid));
                     observeFloorForCool(mesEl);
                 } catch (err) {
-                    console.warn('[TT-Perf-Booster] didCommitContent warning:', err);
+                    console.warn('[轻舟-TT] didCommitContent warning:', err);
                 }
                 return () => {
                     try {
@@ -697,9 +697,9 @@ export async function registerChatSurface() {
                 };
             },
         });
-        console.log('[TT-Perf-Booster] 已接入 TauriTavern Bounded ChatSurface v1 (极轻模式)');
+        console.log('[轻舟-TT] 已接入 TauriTavern Bounded ChatSurface v1 (极轻模式)');
     } catch (err) {
-        console.warn('[TT-Perf-Booster] registerChatSurface skipped:', err);
+        console.warn('[轻舟-TT] registerChatSurface skipped:', err);
     }
 }
 
@@ -1878,6 +1878,10 @@ function collectAccessibleDocuments() {
 
 function isDecorativeOverlayCanvas(cv) {
     if (!cv || !cv.isConnected || isInsideSelfPanel(cv)) return false;
+    // 排除 Live2D / VRM / 立绘等角色模型画布，绝不误伤
+    if (cv.closest?.('[id*="live2d" i], [class*="live2d" i], [id*="vrm" i], [class*="vrm" i], #expression-holder, #visual-novel-wrapper')) {
+        return false;
+    }
     if (manuallyPausedCanvases.has(cv)) return true;
     try {
         const cs = getComputedStyle(cv);
@@ -2404,14 +2408,14 @@ function buildSettingsPanel() {
     const html = `
 <div id="${PANEL_ID}" class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-        <b>TT 性能助手</b>
+        <b>轻舟 · TT 性能助手</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.2.3</span>
+                <span class="tt-pb-env-tag">v2.2.4</span>
             </div>
 
             <div class="tt-pb-card">
@@ -2646,7 +2650,7 @@ async function init() {
         setTimeout(syncOffscreenFloorCool, 700);
     }
 
-    console.log(`[TT-Perf-Booster] v2.2.3 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[轻舟-TT] v2.2.4 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

@@ -1,12 +1,12 @@
 {
-  "display_name": "TT 性能助手 (TT Perf Booster)",
+  "display_name": "轻舟 · TT 性能助手 (Qingzhou TT)",
   "loading_order": 99,
   "requires": [],
   "optional": [],
-  "js": "index.js?v=2.2.3",
-  "css": "style.css?v=2.2.3",
-  "author": "Custom TT Optimizer",
-  "version": "2.2.3",
+  "js": "index.js?v=2.2.4",
+  "css": "style.css?v=2.2.4",
+  "author": "ReneeF0",
+  "version": "2.2.4",
   "homePage": "https://github.com/ReneeF0/tt-mobile-perf-booster",
   "auto_update": false,
   "hooks": {
