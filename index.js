@@ -7,6 +7,8 @@ const DEFAULT_SETTINGS = {
     noopDomGuard: true,
     gentleGpuCool: false,
     offscreenFloorCool: true,
+    pauseAnimUi: true,
+    pauseAnimContent: true,
     flushSaveOnHide: true,
     wakeLockOnGen: true,
     collapseOldIframes: true,
@@ -1438,7 +1440,7 @@ async function cleanHiddenSwipes(btnEl) {
 
 
 // ----------------------------------------------------------------------------
-// 模块 E：手动暂停无限循环动画（CSS/Web 动画 + SVG 内置矢量动画）
+// 模块 E：手动暂停/恢复无限循环动画（分界面美化 / 正文状态栏双范围，支持一键恢复）
 //         & 屏外楼层毛玻璃/动画自动减负（原生 IntersectionObserver，零定时器）
 // ----------------------------------------------------------------------------
 const SVG_SMIL_SELECTOR = 'animate, animateTransform, animateMotion, set';
@@ -1449,7 +1451,10 @@ let offscreenObserver = null;
 const observedCoolFloors = new WeakSet();
 const offscreenPausedAnims = new WeakMap();
 const offscreenPausedSvgs = new WeakMap();
-const manuallyPausedSvgs = new WeakSet();
+
+let isManualAnimPaused = false;
+const manuallyPausedAnims = new Set();
+const manuallyPausedSvgs = new Set();
 
 function hasSvgSmilAnimation(svg) {
     if (!svg || typeof svg.pauseAnimations !== 'function') return false;
@@ -1458,6 +1463,108 @@ function hasSvgSmilAnimation(svg) {
     } catch (_) {
         return false;
     }
+}
+
+function getAnimTargetElement(anim) {
+    const target = anim?.effect?.target;
+    if (!target) return null;
+    return target.nodeType === 1 ? target : (target.parentElement || null);
+}
+
+function isContentAnimElement(el) {
+    return Boolean(el && typeof el.closest === 'function' && el.closest('#chat .mes_text'));
+}
+
+function matchesManualAnimScope(el, cfg) {
+    if (el && typeof el.closest === 'function' && el.closest(`#${PANEL_ID}`)) {
+        return false;
+    }
+    const inContent = isContentAnimElement(el);
+    return inContent ? Boolean(cfg.pauseAnimContent) : Boolean(cfg.pauseAnimUi);
+}
+
+function updatePauseAnimButtonUI() {
+    const btn = document.getElementById('tt_pb_btn_pause_anim');
+    if (!btn) return;
+    if (isManualAnimPaused) {
+        btn.textContent = '恢复无限动画';
+        btn.classList.add('tt-pb-btn-active');
+    } else {
+        btn.textContent = '暂停无限动画';
+        btn.classList.remove('tt-pb-btn-active');
+    }
+}
+
+function pruneDetachedManualAnims() {
+    for (const a of Array.from(manuallyPausedAnims)) {
+        const el = getAnimTargetElement(a);
+        if (!el || !el.isConnected || a.playState === 'idle') {
+            manuallyPausedAnims.delete(a);
+        }
+    }
+    for (const svg of Array.from(manuallyPausedSvgs)) {
+        if (!svg || !svg.isConnected) {
+            manuallyPausedSvgs.delete(svg);
+        }
+    }
+    if (isManualAnimPaused && manuallyPausedAnims.size === 0 && manuallyPausedSvgs.size === 0) {
+        isManualAnimPaused = false;
+        updatePauseAnimButtonUI();
+    }
+}
+
+function isElementInOffscreenCoolFloor(el) {
+    if (!el || typeof el.closest !== 'function') return null;
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.offscreenFloorCool) return null;
+    const mes = el.closest('#chat .mes');
+    if (mes && mes.classList.contains(OFFSCREEN_CLASS)) {
+        return mes;
+    }
+    return null;
+}
+
+function releaseSingleManualAnim(a) {
+    const el = getAnimTargetElement(a);
+    if (!el || !el.isConnected) return false;
+    const offMes = isElementInOffscreenCoolFloor(el);
+    if (offMes) {
+        let animSet = offscreenPausedAnims.get(offMes);
+        if (!animSet) {
+            animSet = new Set();
+            offscreenPausedAnims.set(offMes, animSet);
+        }
+        animSet.add(a);
+        return false;
+    }
+    try {
+        if (a.playState === 'paused') {
+            a.play();
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
+function releaseSingleManualSvg(svg) {
+    if (!svg || !svg.isConnected) return false;
+    const offMes = isElementInOffscreenCoolFloor(svg);
+    if (offMes) {
+        let svgSet = offscreenPausedSvgs.get(offMes);
+        if (!svgSet) {
+            svgSet = new Set();
+            offscreenPausedSvgs.set(offMes, svgSet);
+        }
+        svgSet.add(svg);
+        return false;
+    }
+    try {
+        if (typeof svg.unpauseAnimations === 'function') {
+            svg.unpauseAnimations();
+            return true;
+        }
+    } catch (_) {}
+    return false;
 }
 
 function coolOffscreenFloor(mes) {
@@ -1475,6 +1582,7 @@ function coolOffscreenFloor(mes) {
             const anims = mes.getAnimations({ subtree: true });
             for (let i = 0; i < anims.length; i++) {
                 const a = anims[i];
+                if (manuallyPausedAnims.has(a)) continue;
                 if (a.playState !== 'running') continue;
                 const timing = a.effect?.getComputedTiming?.();
                 if (timing && timing.iterations === Infinity) {
@@ -1517,6 +1625,7 @@ function wakeOnscreenFloor(mes) {
     const animSet = offscreenPausedAnims.get(mes);
     if (animSet) {
         for (const a of animSet) {
+            if (manuallyPausedAnims.has(a)) continue;
             try {
                 if (a.playState === 'paused') a.play();
             } catch (_) {}
@@ -1621,54 +1730,167 @@ function syncOffscreenFloorCool() {
     }
 }
 
-function pauseInfiniteAnimationsOnce() {
+function resumeInfiniteAnimations(silent = false) {
+    let resumedCss = 0;
+    let resumedSvg = 0;
+
+    for (const a of Array.from(manuallyPausedAnims)) {
+        manuallyPausedAnims.delete(a);
+        if (releaseSingleManualAnim(a)) {
+            resumedCss++;
+        }
+    }
+    for (const svg of Array.from(manuallyPausedSvgs)) {
+        manuallyPausedSvgs.delete(svg);
+        if (releaseSingleManualSvg(svg)) {
+            resumedSvg++;
+        }
+    }
+
+    isManualAnimPaused = false;
+    updatePauseAnimButtonUI();
+
+    if (!silent && window.toastr) {
+        if (resumedCss > 0 && resumedSvg > 0) {
+            window.toastr.success(`已恢复 ${resumedCss} 个无限循环动画与 ${resumedSvg} 个 SVG 矢量动画。`);
+        } else if (resumedCss > 0) {
+            window.toastr.success(`已恢复 ${resumedCss} 个无限循环动画。`);
+        } else if (resumedSvg > 0) {
+            window.toastr.success(`已恢复 ${resumedSvg} 个 SVG 矢量动画。`);
+        } else {
+            window.toastr.info('已退出手动暂停状态。');
+        }
+    }
+}
+
+function onPauseAnimScopeChange() {
+    if (!isManualAnimPaused) return;
+    const cfg = getSettings();
+    let released = 0;
+
+    for (const a of Array.from(manuallyPausedAnims)) {
+        const el = getAnimTargetElement(a);
+        if (!el || !el.isConnected) {
+            manuallyPausedAnims.delete(a);
+            continue;
+        }
+        if (!matchesManualAnimScope(el, cfg)) {
+            manuallyPausedAnims.delete(a);
+            if (releaseSingleManualAnim(a)) released++;
+        }
+    }
+
+    for (const svg of Array.from(manuallyPausedSvgs)) {
+        if (!svg || !svg.isConnected) {
+            manuallyPausedSvgs.delete(svg);
+            continue;
+        }
+        if (!matchesManualAnimScope(svg, cfg)) {
+            manuallyPausedSvgs.delete(svg);
+            if (releaseSingleManualSvg(svg)) released++;
+        }
+    }
+
+    if (manuallyPausedAnims.size === 0 && manuallyPausedSvgs.size === 0) {
+        isManualAnimPaused = false;
+        updatePauseAnimButtonUI();
+    }
+
+    if (released > 0 && window.toastr) {
+        window.toastr.info(`已自动恢复取消勾选范围内的 ${released} 个动画。`);
+    }
+}
+
+function toggleInfiniteAnimations() {
+    pruneDetachedManualAnims();
+    if (isManualAnimPaused) {
+        resumeInfiniteAnimations(false);
+        return;
+    }
+
+    const cfg = getSettings();
+    if (!cfg.pauseAnimUi && !cfg.pauseAnimContent) {
+        if (window.toastr) {
+            window.toastr.info('请先在上方勾选至少一个动画暂停范围（界面美化 / 正文状态栏）。');
+        }
+        return;
+    }
+
     let pausedCss = 0;
     let pausedSvg = 0;
 
-    // 1. 暂停所有运行中的无限循环 CSS/Web 动画
+    // 1. 暂停所选范围内运行中的无限循环 CSS/Web 动画（同时接管该范围内已被屏外减负暂停的动画）
     try {
         if (typeof document.getAnimations === 'function') {
             const allAnims = document.getAnimations();
             for (let i = 0; i < allAnims.length; i++) {
                 const a = allAnims[i];
-                if (a.playState !== 'running') continue;
                 const timing = a.effect?.getComputedTiming?.();
-                if (timing && timing.iterations === Infinity) {
+                if (!timing || timing.iterations !== Infinity) continue;
+
+                const el = getAnimTargetElement(a);
+                if (!matchesManualAnimScope(el, cfg)) continue;
+
+                if (a.playState === 'running') {
                     a.pause();
+                    manuallyPausedAnims.add(a);
                     pausedCss++;
+                } else if (a.playState === 'paused') {
+                    const mes = el?.closest?.('#chat .mes');
+                    const offSet = mes ? offscreenPausedAnims.get(mes) : null;
+                    if (offSet && offSet.has(a)) {
+                        offSet.delete(a);
+                        manuallyPausedAnims.add(a);
+                        pausedCss++;
+                    }
                 }
             }
         }
     } catch (_) {}
 
-    // 2. 暂停所有含 SMIL 动效的 <svg> 矢量动画
+    // 2. 暂停所选范围内含 SMIL 动效的 <svg> 矢量动画
     try {
         const svgs = document.querySelectorAll('svg');
         for (let i = 0; i < svgs.length; i++) {
             const svg = svgs[i];
             if (!hasSvgSmilAnimation(svg)) continue;
-            manuallyPausedSvgs.add(svg);
-            if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
-            svg.pauseAnimations();
-            pausedSvg++;
+            if (!matchesManualAnimScope(svg, cfg)) continue;
+
+            const alreadyPaused = typeof svg.animationsPaused === 'function' && svg.animationsPaused();
+            if (!alreadyPaused) {
+                svg.pauseAnimations();
+                manuallyPausedSvgs.add(svg);
+                pausedSvg++;
+            } else {
+                const mes = svg.closest?.('#chat .mes');
+                const offSet = mes ? offscreenPausedSvgs.get(mes) : null;
+                if (offSet && offSet.has(svg)) {
+                    offSet.delete(svg);
+                    manuallyPausedSvgs.add(svg);
+                    pausedSvg++;
+                }
+            }
         }
     } catch (_) {}
 
-    // 3. 清除已记录的屏外自动暂停映射，防止滚回屏幕时把用户手动暂停的无限动画重新恢复
-    document.querySelectorAll('#chat .mes').forEach((mes) => {
-        offscreenPausedAnims.delete(mes);
-        offscreenPausedSvgs.delete(mes);
-    });
+    if (manuallyPausedAnims.size > 0 || manuallyPausedSvgs.size > 0) {
+        isManualAnimPaused = true;
+        updatePauseAnimButtonUI();
+    }
+
+    const scopeLabel = (cfg.pauseAnimUi && cfg.pauseAnimContent)
+        ? '界面美化+正文状态栏'
+        : (cfg.pauseAnimUi ? '界面美化' : '正文状态栏');
 
     if (window.toastr) {
         if (pausedCss > 0 && pausedSvg > 0) {
-            window.toastr.success(`已暂停 ${pausedCss} 个无限循环动画与 ${pausedSvg} 个 SVG 矢量动画。`);
+            window.toastr.success(`已暂停[${scopeLabel}] ${pausedCss} 个循环动画与 ${pausedSvg} 个 SVG 动画（再点可恢复）。`);
         } else if (pausedCss > 0) {
-            window.toastr.success(`已暂停当前 ${pausedCss} 个无限循环动画。`);
+            window.toastr.success(`已暂停[${scopeLabel}] ${pausedCss} 个无限循环动画（再点可恢复）。`);
         } else if (pausedSvg > 0) {
-            window.toastr.success(`已暂停当前 ${pausedSvg} 个 SVG 矢量动画。`);
+            window.toastr.success(`已暂停[${scopeLabel}] ${pausedSvg} 个 SVG 矢量动画（再点可恢复）。`);
         } else {
-            window.toastr.info('当前没有正在运行的无限循环或 SVG 动画。');
+            window.toastr.info(`[${scopeLabel}]内当前没有正在运行的无限循环或 SVG 动画。`);
         }
     }
 }
@@ -1801,7 +2023,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.2.0</span>
+                <span class="tt-pb-env-tag">v2.2.1</span>
             </div>
 
             <div class="tt-pb-card">
@@ -1822,9 +2044,16 @@ function buildSettingsPanel() {
             </div>
 
             <div class="tt-pb-card">
-                <div class="tt-pb-card-title">正则与分支</div>
+                <div class="tt-pb-card-title">动画、正则与分支</div>
                 <div class="tt-pb-scope-row">
-                    <span class="tt-pb-item-label">体检范围</span>
+                    <span class="tt-pb-item-label">动画暂停</span>
+                    <div class="tt-pb-scope-pills">
+                        <label class="tt-pb-pill"><input id="tt_pb_pause_anim_ui" type="checkbox" ${cfg.pauseAnimUi ? 'checked' : ''} /><span>界面美化</span></label>
+                        <label class="tt-pb-pill"><input id="tt_pb_pause_anim_content" type="checkbox" ${cfg.pauseAnimContent ? 'checked' : ''} /><span>正文状态栏</span></label>
+                    </div>
+                </div>
+                <div class="tt-pb-scope-row">
+                    <span class="tt-pb-item-label">正则体检</span>
                     <div class="tt-pb-scope-pills">
                         <label class="tt-pb-pill"><input id="tt_pb_audit_global" type="checkbox" ${cfg.auditGlobalRegex ? 'checked' : ''} /><span>全局</span></label>
                         <label class="tt-pb-pill"><input id="tt_pb_audit_preset" type="checkbox" ${cfg.auditPresetRegex ? 'checked' : ''} /><span>预设</span></label>
@@ -1897,6 +2126,8 @@ function buildSettingsPanel() {
     bindCheckbox('tt_pb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindCheckbox('tt_pb_keep_last_swipe', 'keepLastSwipeOnClean');
+    bindCheckbox('tt_pb_pause_anim_ui', 'pauseAnimUi', onPauseAnimScopeChange);
+    bindCheckbox('tt_pb_pause_anim_content', 'pauseAnimContent', onPauseAnimScopeChange);
     bindCheckbox('tt_pb_audit_global', 'auditGlobalRegex');
     bindCheckbox('tt_pb_audit_preset', 'auditPresetRegex');
     bindCheckbox('tt_pb_audit_scoped', 'auditScopedRegex');
@@ -1906,7 +2137,8 @@ function buildSettingsPanel() {
         scheduleScan(50);
     });
 
-    document.getElementById('tt_pb_btn_pause_anim')?.addEventListener('click', pauseInfiniteAnimationsOnce);
+    document.getElementById('tt_pb_btn_pause_anim')?.addEventListener('click', toggleInfiniteAnimations);
+    updatePauseAnimButtonUI();
     document.getElementById('tt_pb_btn_refresh')?.addEventListener('click', refreshStatsUI);
     document.getElementById('tt_pb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
     document.getElementById('tt_pb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
@@ -1998,10 +2230,16 @@ async function init() {
             eventSource.on(ev, markChatDirty);
         }
         if (event_types.CHAT_CHANGED) {
-            eventSource.on(event_types.CHAT_CHANGED, clearChatDirty);
+            eventSource.on(event_types.CHAT_CHANGED, () => {
+                clearChatDirty();
+                pruneDetachedManualAnims();
+            });
         }
         if (event_types.CHAT_LOADED) {
-            eventSource.on(event_types.CHAT_LOADED, clearChatDirty);
+            eventSource.on(event_types.CHAT_LOADED, () => {
+                clearChatDirty();
+                pruneDetachedManualAnims();
+            });
         }
     }
 
@@ -2015,7 +2253,7 @@ async function init() {
         setTimeout(syncOffscreenFloorCool, 700);
     }
 
-    console.log(`[TT-Perf-Booster] v2.2.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v2.2.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

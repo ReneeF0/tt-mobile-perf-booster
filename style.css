@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TT Perf Booster v2.2.0 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
+   TT Perf Booster v2.2.1 - TauriTavern (2.3.0 iOS & 2.5.1) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
@@ -304,6 +304,8 @@ body.tt-pb-gpu-cool #chat .mes_block {
 .tt-pb-scope-pills {
     display: inline-flex;
     align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 6px;
 }
 
@@ -393,6 +395,11 @@ body.tt-pb-gpu-cool #chat .mes_block {
 
 .tt-pb-action-btn.tt-pb-span-2 {
     grid-column: span 2;
+}
+
+.tt-pb-action-btn.tt-pb-btn-active {
+    border-color: rgba(59, 130, 246, 0.72) !important;
+    background: rgba(59, 130, 246, 0.16) !important;
 }
 
 .tt-pb-regex-audit-box {
