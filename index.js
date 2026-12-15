@@ -1729,6 +1729,40 @@ function syncOffscreenFloorCool() {
 }
 
 // ---------- 按需精细动画扫描、分组、定位与单条开关 ----------
+const ANIM_NAME_HINTS = [
+    [/snow|flake/i, '飘雪动效'],
+    [/sakura|petal|blossom|flower/i, '落花动效'],
+    [/rain|drop/i, '雨滴动效'],
+    [/star|twinkle|sparkle|glitter/i, '星光闪烁'],
+    [/particle|firefly|dust|bubble/i, '粒子漂浮'],
+    [/aurora|nebula|cloud|mist|fog/i, '氛围流光'],
+    [/gradient|rainbow|hue|chroma|spectrum/i, '渐变流色'],
+    [/shimmer|shine|sheen|glint|sweep/i, '扫光特效'],
+    [/glow|neon|aura|halo|light/i, '发光/光晕'],
+    [/breath|pulse|beat|heart|throb/i, '呼吸脉动'],
+    [/float|hover|levitate|drift|bob/i, '悬浮漂动'],
+    [/sway|wave|swing|pendulum|ripple/i, '摇曳波纹'],
+    [/spin|rotate|turn|orbit|revolve/i, '旋转动效'],
+    [/bounce|jump|hop/i, '弹跳动效'],
+    [/shake|wiggle|vibrate|jitter/i, '抖动动效'],
+    [/fade|blink|flash|flicker/i, '闪烁/渐隐'],
+    [/marquee|scroll|slide|move|pan|flow/i, '滚动/流动'],
+    [/typing|caret|cursor/i, '光标闪烁'],
+    [/border|frame|edge/i, '边框动效'],
+];
+
+const EL_ROLE_HINTS = [
+    [/avatar|portrait/i, '头像'],
+    [/title|heading|header|caption|name_text/i, '标题/名字'],
+    [/badge|tag|pill|chip/i, '标签'],
+    [/btn|button/i, '按钮'],
+    [/icon|fa-|emoji/i, '图标'],
+    [/border|frame|ring/i, '边框'],
+    [/progress|bar|meter/i, '进度条'],
+    [/bg|background|backdrop|wallpaper/i, '背景'],
+    [/card|panel|box|status/i, '卡片/状态栏'],
+];
+
 function classifyAnimRegion(el, hostIframe = null) {
     if (hostIframe) {
         if (hostIframe.closest?.('#chat .mes_text')) return '正文框架';
@@ -1743,22 +1777,56 @@ function classifyAnimRegion(el, hostIframe = null) {
     return '界面/脚本浮层';
 }
 
+function detectElementRole(el, anim = null) {
+    if (!el) return '';
+    const tag = el.tagName || '';
+    const sig = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+    let role = '';
+    if (el.closest?.('.mesAvatarWrapper, .avatar')) {
+        role = '头像';
+    } else if (/^H[1-6]$/.test(tag) || el.closest?.('.name_text')) {
+        role = '标题/名字';
+    } else if (tag === 'BUTTON' || tag === 'A') {
+        role = '按钮';
+    } else if (tag === 'IMG') {
+        role = '图片';
+    } else if (tag === 'SVG') {
+        role = '矢量图标';
+    } else {
+        for (let i = 0; i < EL_ROLE_HINTS.length; i++) {
+            if (EL_ROLE_HINTS[i][0].test(sig)) {
+                role = EL_ROLE_HINTS[i][1];
+                break;
+            }
+        }
+    }
+    const pseudo = anim?.effect?.pseudoElement;
+    if (pseudo === '::before' || pseudo === '::after') {
+        return role ? `${role}装饰层` : '装饰光效层';
+    }
+    return role;
+}
+
 function extractReadableHint(el) {
     if (!el) return '';
     try {
         const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (rawText && rawText.length <= 24) return `"${rawText}"`;
-        if (rawText && rawText.length > 24) return `"${rawText.slice(0, 16)}…"`;
+        if (rawText && rawText.length <= 20) return `"${rawText}"`;
+        if (rawText && rawText.length > 20) return `"${rawText.slice(0, 14)}…"`;
     } catch (_) {}
-    if (el.id) return `#${el.id.slice(0, 26)}`;
+    const attrLabel = el.getAttribute?.('aria-label') || el.getAttribute?.('title') || el.getAttribute?.('alt');
+    if (attrLabel && attrLabel.trim()) {
+        return `"${attrLabel.trim().slice(0, 16)}"`;
+    }
+    if (el.id) return `#${el.id.slice(0, 24)}`;
     if (typeof el.className === 'string' && el.className.trim()) {
         const cls = el.className.trim().split(/\s+/).filter((c) => !c.startsWith('tt-pb-')).slice(0, 2).join('.');
-        if (cls) return `.${cls.slice(0, 28)}`;
+        if (cls) return `.${cls.slice(0, 26)}`;
     }
     return el.tagName ? el.tagName.toLowerCase() : '元素';
 }
 
-function getCssAnimDisplayName(anim) {
+function getCssAnimRawName(anim) {
     if (typeof anim.animationName === 'string' && anim.animationName) {
         return anim.animationName;
     }
@@ -1772,7 +1840,24 @@ function getCssAnimDisplayName(anim) {
             if (props.length > 0) return `JS:${props.slice(0, 2).join('+')}`;
         }
     } catch (_) {}
-    return '动态效果';
+    return '';
+}
+
+function buildFriendlyAnimName(rawName, el, anim) {
+    const sig = `${rawName} ${el?.id || ''} ${typeof el?.className === 'string' ? el.className : ''}`;
+    let effectZh = '';
+    for (let i = 0; i < ANIM_NAME_HINTS.length; i++) {
+        if (ANIM_NAME_HINTS[i][0].test(sig)) {
+            effectZh = ANIM_NAME_HINTS[i][1];
+            break;
+        }
+    }
+    const role = detectElementRole(el, anim);
+    if (role && effectZh) return `${role} · ${effectZh}`;
+    if (effectZh) return effectZh;
+    if (role && rawName) return `${role}动效 (${rawName})`;
+    if (role) return `${role}动效`;
+    return rawName || '动态效果';
 }
 
 function collectAccessibleDocuments() {
@@ -1823,6 +1908,7 @@ function scanAnimationGroups() {
                 kind: meta.kind,
                 region: meta.region,
                 name: meta.name,
+                rawName: meta.rawName || '',
                 hints: [],
                 items: [],
                 elements: [],
@@ -1858,13 +1944,14 @@ function scanAnimationGroups() {
                 if (!el || !el.isConnected || isInsideSelfPanel(el)) continue;
 
                 const region = classifyAnimRegion(el, hostIframe);
-                const animName = getCssAnimDisplayName(a);
+                const rawName = getCssAnimRawName(a);
+                const displayName = buildFriendlyAnimName(rawName, el, a);
                 const hint = extractReadableHint(el);
                 // 若元素自身带明确短文案（如动态装饰标题），按文案细分，避免与同区其他同类动效混在一起
                 const textDistinguish = hint.startsWith('"') ? `|txt:${hint}` : '';
-                const key = `css|${region}|${animName}${textDistinguish}`;
+                const key = `css|${region}|${rawName || displayName}${textDistinguish}`;
 
-                addToGroup(key, { kind: 'css', region, name: animName, hint, hostIframe }, {
+                addToGroup(key, { kind: 'css', region, name: displayName, rawName, hint, hostIframe }, {
                     item: a,
                     el,
                     isManualPaused: isManual,
@@ -1886,7 +1973,7 @@ function scanAnimationGroups() {
                 const region = classifyAnimRegion(svg, hostIframe);
                 const hint = extractReadableHint(svg.parentElement || svg);
                 const key = `svg|${region}|${hint}`;
-                addToGroup(key, { kind: 'svg', region, name: 'SVG 矢量动效', hint, hostIframe }, {
+                addToGroup(key, { kind: 'svg', region, name: 'SVG 矢量动效', rawName: 'SVG', hint, hostIframe }, {
                     item: svg,
                     el: svg,
                     isManualPaused: isManual,
@@ -1903,8 +1990,10 @@ function scanAnimationGroups() {
                 const isManual = manuallyPausedCanvases.has(cv);
                 const region = hostIframe ? '脚本框架画布' : '脚本/背景画布';
                 const hint = extractReadableHint(cv);
+                const displayName = buildFriendlyAnimName('canvas', cv, null);
+                const label = displayName === 'canvas' ? '装饰画布 (如落雪/粒子)' : `装饰画布 · ${displayName}`;
                 const key = `canvas|${region}|${hint}|${i}`;
-                addToGroup(key, { kind: 'canvas', region, name: '装饰画布 (如落雪/粒子)', hint, hostIframe }, {
+                addToGroup(key, { kind: 'canvas', region, name: label, rawName: 'canvas', hint, hostIframe }, {
                     item: cv,
                     el: cv,
                     isManualPaused: isManual,
@@ -1914,10 +2003,34 @@ function scanAnimationGroups() {
     }
 
     const list = Array.from(groupsMap.values());
-    // 优先把已手动暂停和实例数多（最耗电）的排在前面
+    // 仅在扫描时排一次序；之后点击单个开关原地更新，绝不重排也不回顶
     list.sort((a, b) => (b.pausedCount - a.pausedCount) || (b.items.length - a.items.length));
     lastScannedAnimGroups = list;
     return list;
+}
+
+function recountGroupState(group) {
+    if (!group) return;
+    let paused = 0;
+    let running = 0;
+    if (group.kind === 'css') {
+        for (const a of group.items) {
+            if (manuallyPausedAnims.has(a)) paused++;
+            else running++;
+        }
+    } else if (group.kind === 'svg') {
+        for (const svg of group.items) {
+            if (manuallyPausedSvgs.has(svg)) paused++;
+            else running++;
+        }
+    } else if (group.kind === 'canvas') {
+        for (const cv of group.items) {
+            if (manuallyPausedCanvases.has(cv)) paused++;
+            else running++;
+        }
+    }
+    group.pausedCount = paused;
+    group.runningCount = running;
 }
 
 function setAnimGroupPaused(group, shouldPause) {
@@ -1976,8 +2089,33 @@ function setAnimGroupPaused(group, shouldPause) {
         }
     }
 
+    recountGroupState(group);
     updateAnimButtonBadge();
     return changed;
+}
+
+function syncAnimRowUI(box, idx) {
+    if (!box) return;
+    const group = lastScannedAnimGroups[idx];
+    if (!group) return;
+    recountGroupState(group);
+
+    const isPaused = group.pausedCount > 0 && group.runningCount === 0;
+    const row = box.querySelector(`.tt-pb-anim-item[data-idx="${idx}"]`);
+    if (row) {
+        row.classList.toggle('is-paused', isPaused);
+        const dot = row.querySelector('.tt-pb-anim-dot');
+        if (dot) dot.textContent = isPaused ? '⏸️' : '▶️';
+        const btn = row.querySelector('.tt-pb-anim-toggle');
+        if (btn) {
+            btn.textContent = isPaused ? '恢复' : '暂停';
+            btn.classList.toggle('paused', isPaused);
+        }
+    }
+
+    const totalPaused = lastScannedAnimGroups.reduce((acc, g) => acc + g.pausedCount, 0);
+    const numEl = document.getElementById('tt_pb_anim_paused_num');
+    if (numEl) numEl.textContent = String(totalPaused);
 }
 
 function flashLocateGroup(group) {
@@ -2024,15 +2162,19 @@ function resumeAllManualAnimations(silent = false) {
             resumed++;
         }
     }
+    for (let i = 0; i < lastScannedAnimGroups.length; i++) {
+        recountGroupState(lastScannedAnimGroups[i]);
+    }
     updateAnimButtonBadge();
     if (!silent && window.toastr) {
         window.toastr.success(resumed > 0 ? `已恢复 ${resumed} 处手动暂停的动效。` : '当前没有被手动暂停的动效。');
     }
 }
 
-function renderAnimManagerBox(forceOpen = true) {
+function renderAnimManagerBox(forceOpen = true, preserveScroll = false) {
     const box = document.getElementById('tt_pb_anim_box');
     if (!box) return;
+    const prevScrollTop = preserveScroll ? (box.querySelector('.tt-pb-anim-list')?.scrollTop || 0) : 0;
     if (forceOpen) box.classList.add('open');
 
     const groups = scanAnimationGroups();
@@ -2041,7 +2183,7 @@ function renderAnimManagerBox(forceOpen = true) {
             '<div>✅ 当前页面（含脚本与同源框架）没有检测到正在运行的无限循环动效或装饰画布。</div>',
             '<div class="tt-pb-btn-grid"><button id="tt_pb_anim_rescan" type="button" class="tt-pb-action-btn">重新扫描</button><button id="tt_pb_anim_close" type="button" class="tt-pb-action-btn">收起</button></div>',
         ].join('');
-        document.getElementById('tt_pb_anim_rescan')?.addEventListener('click', () => renderAnimManagerBox(true));
+        document.getElementById('tt_pb_anim_rescan')?.addEventListener('click', () => renderAnimManagerBox(true, false));
         document.getElementById('tt_pb_anim_close')?.addEventListener('click', () => box.classList.remove('open'));
         return;
     }
@@ -2052,13 +2194,18 @@ function renderAnimManagerBox(forceOpen = true) {
     const rowsHtml = groups.map((g, idx) => {
         const isPaused = g.pausedCount > 0 && g.runningCount === 0;
         const countBadge = g.items.length > 1 ? ` ×${g.items.length}` : '';
-        const hintText = g.hints.length > 0 ? g.hints.join(' / ') : '';
+        const subParts = [];
+        if (g.hints.length > 0) subParts.push(g.hints.join(' / '));
+        if (g.rawName && !g.name.includes(g.rawName) && g.rawName !== 'SVG' && g.rawName !== 'canvas') {
+            subParts.push(g.rawName);
+        }
+        const subText = subParts.join(' · ');
         const statusDot = isPaused ? '⏸️' : '▶️';
         return `
-            <div class="tt-pb-anim-item">
+            <div class="tt-pb-anim-item${isPaused ? ' is-paused' : ''}" data-idx="${idx}">
                 <div class="tt-pb-anim-meta">
-                    <div class="tt-pb-anim-title">${statusDot} <b>[${escapeHtml(g.region)}]</b> ${escapeHtml(g.name)}${countBadge}</div>
-                    ${hintText ? `<div class="tt-pb-anim-sub">${escapeHtml(hintText)}</div>` : ''}
+                    <div class="tt-pb-anim-title"><span class="tt-pb-anim-dot">${statusDot}</span> <b>[${escapeHtml(g.region)}]</b> ${escapeHtml(g.name)}${countBadge}</div>
+                    ${subText ? `<div class="tt-pb-anim-sub">${escapeHtml(subText)}</div>` : ''}
                 </div>
                 <div class="tt-pb-anim-ops">
                     <button type="button" class="tt-pb-mini-btn tt-pb-anim-locate" data-idx="${idx}" title="在屏幕上闪框定位">定位</button>
@@ -2069,8 +2216,8 @@ function renderAnimManagerBox(forceOpen = true) {
     }).join('');
 
     box.innerHTML = [
-        `<div>🎞️ 检测到 <b>${groups.length}</b> 组动效（共 ${totalInstances} 处 ｜ 已手动暂停 <b>${totalPaused}</b> 处）</div>`,
-        `<div class="tt-pb-hint">支持按条目单独暂停/恢复；点「定位」可在界面上闪框确认位置。脚本画布暂停会隐藏画面减负，如需彻底停掉脚本循环请在对应脚本内关闭。</div>`,
+        `<div>🎞️ 检测到 <b>${groups.length}</b> 组动效（共 ${totalInstances} 处 ｜ 已手动暂停 <b id="tt_pb_anim_paused_num">${totalPaused}</b> 处）</div>`,
+        `<div class="tt-pb-hint">点击单条「暂停/恢复」会原地切换不回顶，方便逐条试效果；点「定位」可在界面上闪框确认位置。</div>`,
         `<div class="tt-pb-anim-list">${rowsHtml}</div>`,
         `<div class="tt-pb-btn-grid">
             <button id="tt_pb_anim_pause_all" type="button" class="tt-pb-action-btn">全部暂停</button>
@@ -2080,6 +2227,11 @@ function renderAnimManagerBox(forceOpen = true) {
         </div>`,
     ].join('');
 
+    if (preserveScroll && prevScrollTop > 0) {
+        const listEl = box.querySelector('.tt-pb-anim-list');
+        if (listEl) listEl.scrollTop = prevScrollTop;
+    }
+
     box.querySelectorAll('.tt-pb-anim-locate').forEach((btn) => {
         btn.addEventListener('click', () => {
             const idx = parseInt(btn.dataset.idx, 10);
@@ -2087,6 +2239,7 @@ function renderAnimManagerBox(forceOpen = true) {
         });
     });
 
+    // 原地更新状态：不重绘整个列表、不重新排序、绝不回顶
     box.querySelectorAll('.tt-pb-anim-toggle').forEach((btn) => {
         btn.addEventListener('click', () => {
             const idx = parseInt(btn.dataset.idx, 10);
@@ -2094,27 +2247,29 @@ function renderAnimManagerBox(forceOpen = true) {
             if (!group) return;
             const currentlyPaused = group.pausedCount > 0 && group.runningCount === 0;
             setAnimGroupPaused(group, !currentlyPaused);
-            renderAnimManagerBox(true);
+            syncAnimRowUI(box, idx);
         });
     });
 
     document.getElementById('tt_pb_anim_pause_all')?.addEventListener('click', () => {
         let count = 0;
-        for (const g of lastScannedAnimGroups) {
-            count += setAnimGroupPaused(g, true);
+        for (let i = 0; i < lastScannedAnimGroups.length; i++) {
+            count += setAnimGroupPaused(lastScannedAnimGroups[i], true);
+            syncAnimRowUI(box, i);
         }
         if (window.toastr) {
             window.toastr.success(count > 0 ? `已暂停当前 ${count} 处动效（随时可单条或全部恢复）。` : '全部动效已处于暂停状态。');
         }
-        renderAnimManagerBox(true);
     });
 
     document.getElementById('tt_pb_anim_resume_all')?.addEventListener('click', () => {
         resumeAllManualAnimations(false);
-        renderAnimManagerBox(true);
+        for (let i = 0; i < lastScannedAnimGroups.length; i++) {
+            syncAnimRowUI(box, i);
+        }
     });
 
-    document.getElementById('tt_pb_anim_rescan')?.addEventListener('click', () => renderAnimManagerBox(true));
+    document.getElementById('tt_pb_anim_rescan')?.addEventListener('click', () => renderAnimManagerBox(true, true));
     document.getElementById('tt_pb_anim_close')?.addEventListener('click', () => box.classList.remove('open'));
 }
 
@@ -2124,7 +2279,7 @@ function toggleAnimManagerBox() {
     if (box.classList.contains('open')) {
         box.classList.remove('open');
     } else {
-        renderAnimManagerBox(true);
+        renderAnimManagerBox(true, false);
     }
 }
 
@@ -2256,7 +2411,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.2.2</span>
+                <span class="tt-pb-env-tag">v2.2.3</span>
             </div>
 
             <div class="tt-pb-card">
@@ -2491,7 +2646,7 @@ async function init() {
         setTimeout(syncOffscreenFloorCool, 700);
     }
 
-    console.log(`[TT-Perf-Booster] v2.2.2 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[TT-Perf-Booster] v2.2.3 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
