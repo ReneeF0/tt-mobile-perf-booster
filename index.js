@@ -7,6 +7,7 @@ const DEFAULT_SETTINGS = {
     noopDomGuard: true,
     gentleGpuCool: false,
     offscreenFloorCool: true,
+    iosAntiOom: true,
     flushSaveOnHide: true,
     streamDraftGuard: true,
     wakeLockOnGen: true,
@@ -87,11 +88,24 @@ function saveSettings() {
         ctx.saveSettingsDebounced();
     }
 }
+function isTtPanelRuntimeActive() {
+    try {
+        if (window.__TAURITAVERN_PANEL_RUNTIME__) return true;
+        const p = String(window.localStorage?.getItem('tt:panelRuntimeProfile') || '').trim();
+        return Boolean(p && p !== 'off');
+    } catch (_) {
+        return false;
+    }
+}
+
 function applyBodyClasses() {
     const cfg = getSettings();
     const active = !!cfg.enabled;
     document.body.classList.toggle('tt-pb-drawer-fast', active && !!cfg.drawerInstantScroll);
     document.body.classList.toggle('tt-pb-gpu-cool', active && !!cfg.gentleGpuCool);
+    // 仅在 TT 原生「后台面板自动冻结」关闭时，启用闭合顶栏抽屉隔离，避免重复接管
+    const useClosedDrawerIso = active && !!cfg.iosAntiOom && !isTtPanelRuntimeActive();
+    document.body.classList.toggle('tt-pb-closed-drawer-iso', useClosedDrawerIso);
     syncNoopGuardState();
     syncOffscreenFloorCool();
 }
@@ -235,39 +249,6 @@ function installNoopDomGuard() {
                         }
                     }
                     tcDesc.set.call(this, val);
-                },
-            });
-        }
-    } catch (_) {}
-
-    // 补强防「白写」2：拦截向轻量卡片/状态容器重复写入一模一样的 innerHTML（流式生成与表单/媒体节点自动放行）
-    try {
-        const htmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
-        const SKIP_INNER_HTML_RE = /<(?:input|textarea|select|iframe|audio|video|canvas|script)\b/i;
-        if (htmlDesc && htmlDesc.configurable && typeof htmlDesc.get === 'function' && typeof htmlDesc.set === 'function') {
-            Object.defineProperty(Element.prototype, 'innerHTML', {
-                configurable: true,
-                enumerable: htmlDesc.enumerable,
-                get: htmlDesc.get,
-                set(val) {
-                    if (
-                        noopGuardActive
-                        && !isGenerating
-                        && typeof val === 'string'
-                        && val.length <= 8192
-                        && this.childElementCount <= 30
-                        && this.id !== 'chat'
-                        && !this.isContentEditable
-                        && !(this.classList && this.classList.contains('mes_text'))
-                        && !SKIP_INNER_HTML_RE.test(val)
-                    ) {
-                        try {
-                            if (htmlDesc.get.call(this) === val) {
-                                return;
-                            }
-                        } catch (_) {}
-                    }
-                    htmlDesc.set.call(this, val);
                 },
             });
         }
@@ -459,6 +440,55 @@ function createPlaceholder(el, mode = 'iframe') {
     return box;
 }
 
+const unloadedIframeSources = new WeakMap();
+
+function isTtManagedIframe(iframe) {
+    if (!iframe || iframe.nodeType !== 1) return false;
+    return Boolean(
+        iframe.dataset?.ttRuntimeManaged === '1'
+        || iframe.closest?.('[data-tt-runtime-slot-id]')
+    );
+}
+
+function unloadIframeMemory(iframe) {
+    if (!iframe || !iframe.isConnected || isTtManagedIframe(iframe)) return;
+    if (unloadedIframeSources.has(iframe)) return;
+    try {
+        const hasSrcdoc = iframe.hasAttribute('srcdoc');
+        const srcdocVal = hasSrcdoc ? iframe.getAttribute('srcdoc') : null;
+        const srcAttr = iframe.getAttribute('src');
+        // 仅对可安全重建的 srcdoc 或非空 src 执行真卸载，避免丢失纯脚本动态注入且无源码的 iframe
+        if (hasSrcdoc && srcdocVal && srcdocVal.length > 0) {
+            unloadedIframeSources.set(iframe, { kind: 'srcdoc', value: srcdocVal });
+            iframe.removeAttribute('srcdoc');
+            iframe.setAttribute('src', 'about:blank');
+        } else if (srcAttr && srcAttr !== 'about:blank' && !srcAttr.startsWith('blob:')) {
+            unloadedIframeSources.set(iframe, { kind: 'src', value: srcAttr });
+            iframe.setAttribute('src', 'about:blank');
+        }
+    } catch (_) {}
+}
+
+function restoreIframeMemory(iframe) {
+    const saved = unloadedIframeSources.get(iframe);
+    if (!saved || !iframe) return false;
+    unloadedIframeSources.delete(iframe);
+    try {
+        if (saved.kind === 'srcdoc') {
+            if (iframe.getAttribute('src') === 'about:blank') {
+                iframe.removeAttribute('src');
+            }
+            iframe.setAttribute('srcdoc', saved.value);
+            return true;
+        }
+        if (saved.kind === 'src') {
+            iframe.setAttribute('src', saved.value);
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
 function collapseTargetElement(el, mode = 'iframe') {
     if (!el || !el.isConnected || !el.parentNode) return;
     if (el.dataset.ttPbHidden === '1' || el.dataset.ttPbExpanded === '1') return;
@@ -467,6 +497,10 @@ function collapseTargetElement(el, mode = 'iframe') {
     const placeholder = createPlaceholder(el, mode);
     if (mode === 'iframe') {
         el.classList.add('tt-pb-iframe-collapsed');
+        const cfg = getSettings();
+        if (cfg.enabled && cfg.iosAntiOom) {
+            unloadIframeMemory(el);
+        }
     } else {
         el.classList.add('tt-pb-html-collapsed');
     }
@@ -482,9 +516,14 @@ function restorePlaceholder(placeholder, addRecollapseBar = false) {
     if (mode === 'iframe') {
         el.classList.remove('tt-pb-iframe-collapsed');
         delete el.dataset.ttPbHidden;
+        const reloadedFromMem = restoreIframeMemory(el);
         if (placeholder.parentNode) placeholder.remove();
         storedIframes.delete(placeholder);
-        wakeUpIframeOnExpand(el);
+        if (reloadedFromMem) {
+            setTimeout(() => wakeUpIframeOnExpand(el), 180);
+        } else {
+            wakeUpIframeOnExpand(el);
+        }
     } else {
         el.classList.remove('tt-pb-html-collapsed');
         delete el.dataset.ttPbHidden;
@@ -513,6 +552,7 @@ function restoreAllCollapsed(scope = document) {
     scope.querySelectorAll('.tt-pb-iframe-collapsed').forEach((el) => {
         el.classList.remove('tt-pb-iframe-collapsed');
         delete el.dataset.ttPbHidden;
+        restoreIframeMemory(el);
     });
 }
 
@@ -1375,10 +1415,17 @@ function refreshStatsUI() {
     const domWarn = domNodes > 15000 ? ' 🔴过高' : (domNodes > 8000 ? ' ⚠️偏高' : ' ✅健康');
     const windowNote = env.isTauri ? '（当前窗口）' : '';
 
+    const parkedTtIframes = document.querySelectorAll('#tt-embedded-runtime-iframe-parking-lot iframe').length;
+    const panelRtOn = isTtPanelRuntimeActive();
+    const ttStatusHtml = env.isTauri
+        ? `<div class="tt-pb-hint">TT 原生防爆状态：虚拟化 <b>${env.isBoundedSurface ? '已开 ✅' : '未开 ⚠️'}</b> ｜ 后台面板冻结 <b>${panelRtOn ? '已开 ✅' : '未开（已由轻舟代为隔离）'}</b>${parkedTtIframes > 0 ? ` ｜ 驻留旧框架 <b>${parkedTtIframes}</b>` : ''}</div>`
+        : '';
+
     box.innerHTML = [
         `<div>页面总 DOM 节点：<b>${domNodes}</b>${domWarn}</div>`,
         `<div>已挂载楼层：<b>${renderedMes}</b> 楼 ｜ 活动 iframe：<b>${activeIframes}</b> ｜ 已收起：<b>${collapsedCount}</b></div>`,
         `<div>载入楼层${windowNote}：<b>${chatArr.length}</b> 楼 ｜ 隐藏 Swipe：<b>${hiddenSwipes}</b> 条</div>`,
+        ttStatusHtml,
         extHtml ? `<div class="tt-pb-section-title">🔌 单个拓展/浮层 DOM 排行 Top 8</div><ul class="tt-pb-top-list">${extHtml}</ul>` : '',
     ].join('');
 }
@@ -1454,11 +1501,13 @@ const OFFSCREEN_CLASS = 'tt-pb-offscreen';
 const CANVAS_PAUSED_CLASS = 'tt-pb-canvas-paused';
 const LOCATE_FLASH_CLASS = 'tt-pb-locate-flash';
 const OFFSCREEN_MARGIN = '350px 0px 350px 0px';
+const TRANSPARENT_1PX_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 let offscreenObserver = null;
 const observedCoolFloors = new WeakSet();
 const offscreenPausedAnims = new WeakMap();
 const offscreenPausedSvgs = new WeakMap();
+const offscreenReleasedImgs = new WeakMap();
 
 // 手动精细暂停追踪（仅记录被本助手手动暂停的实例，确保随时无损恢复）
 const manuallyPausedAnims = new Set();
@@ -1624,11 +1673,66 @@ function coolOffscreenFloor(mes) {
             }
         }
     } catch (_) {}
+
+    // iOS 抗闪退：释放屏外旧楼正文中大图的已解码 GPU 位图纹理（跳过头像与小图标，保留原高度防跳滚）
+    const cfg = getSettings();
+    if (cfg.enabled && cfg.iosAntiOom) {
+        try {
+            const imgs = mes.querySelectorAll('.mes_text img, .mes_media_wrapper img');
+            if (imgs.length > 0) {
+                let imgMap = offscreenReleasedImgs.get(mes);
+                for (let i = 0; i < imgs.length; i++) {
+                    const img = imgs[i];
+                    if (imgMap && imgMap.has(img)) continue;
+                    const rawSrc = img.getAttribute('src');
+                    if (!rawSrc || rawSrc === TRANSPARENT_1PX_GIF || rawSrc.startsWith('blob:')) continue;
+                    // 仅释放自然分辨率偏大的图片（宽或高 >= 320px，或超长 data: 大图），避免折腾小表情图标
+                    const nw = img.naturalWidth || 0;
+                    const nh = img.naturalHeight || 0;
+                    const isHeavy = (nw >= 320 || nh >= 320) || (rawSrc.startsWith('data:image/') && rawSrc.length > 32768);
+                    if (!isHeavy) continue;
+                    const curW = img.clientWidth || 0;
+                    const curH = img.clientHeight || 0;
+                    if (!imgMap) {
+                        imgMap = new Map();
+                        offscreenReleasedImgs.set(mes, imgMap);
+                    }
+                    imgMap.set(img, {
+                        src: rawSrc,
+                        srcset: img.getAttribute('srcset'),
+                        prevMinH: img.style.minHeight,
+                        prevMinW: img.style.minWidth,
+                    });
+                    if (curH > 0 && !img.style.minHeight) img.style.minHeight = `${curH}px`;
+                    if (curW > 0 && !img.style.minWidth) img.style.minWidth = `${curW}px`;
+                    if (img.hasAttribute('srcset')) img.removeAttribute('srcset');
+                    img.decoding = 'async';
+                    img.setAttribute('src', TRANSPARENT_1PX_GIF);
+                }
+            }
+        } catch (_) {}
+    }
 }
 
 function wakeOnscreenFloor(mes) {
     if (!mes) return;
     mes.classList.remove(OFFSCREEN_CLASS);
+
+    const imgMap = offscreenReleasedImgs.get(mes);
+    if (imgMap) {
+        for (const [img, saved] of imgMap.entries()) {
+            try {
+                if (img && img.isConnected) {
+                    if (saved.srcset) img.setAttribute('srcset', saved.srcset);
+                    img.setAttribute('src', saved.src);
+                    img.style.minHeight = saved.prevMinH || '';
+                    img.style.minWidth = saved.prevMinW || '';
+                }
+            } catch (_) {}
+        }
+        imgMap.clear();
+        offscreenReleasedImgs.delete(mes);
+    }
 
     const animSet = offscreenPausedAnims.get(mes);
     if (animSet) {
@@ -1733,6 +1837,12 @@ function syncOffscreenFloorCool() {
         }
         if (!observedCoolFloors.has(mes)) {
             observedCoolFloors.add(mes);
+            if (cfg.iosAntiOom) {
+                mes.querySelectorAll('img:not([decoding])').forEach((img) => {
+                    img.decoding = 'async';
+                    if (!img.hasAttribute('loading')) img.loading = 'lazy';
+                });
+            }
             obs.observe(mes);
         }
     }
@@ -2875,7 +2985,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.3.0</span>
+                <span class="tt-pb-env-tag">v2.3.1</span>
             </div>
 
             <div class="tt-pb-card">
@@ -2885,6 +2995,7 @@ function buildSettingsPanel() {
                 ${toggleRow('tt_pb_noop_guard', '防插件空转拦截', cfg.noopDomGuard)}
                 ${toggleRow('tt_pb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
                 ${toggleRow('tt_pb_offscreen_cool', '屏外楼层毛玻璃与动画减负', cfg.offscreenFloorCool)}
+                ${toggleRow('tt_pb_ios_anti_oom', 'iOS 抗闪退内存释放（真卸载旧框架/大图/闭合抽屉）', cfg.iosAntiOom)}
                 ${toggleRow('tt_pb_flush_save', '切后台秒存防丢消息', cfg.flushSaveOnHide)}
                 ${toggleRow('tt_pb_stream_draft', '流式防丢草稿（中断一键补回）', cfg.streamDraftGuard)}
                 ${toggleRow('tt_pb_wake_lock', '生成期防息屏', cfg.wakeLockOnGen)}
@@ -2963,6 +3074,11 @@ function buildSettingsPanel() {
     bindCheckbox('tt_pb_noop_guard', 'noopDomGuard', applyBodyClasses);
     bindCheckbox('tt_pb_gpu_cool', 'gentleGpuCool', applyBodyClasses);
     bindCheckbox('tt_pb_offscreen_cool', 'offscreenFloorCool', syncOffscreenFloorCool);
+    bindCheckbox('tt_pb_ios_anti_oom', 'iosAntiOom', () => {
+        applyBodyClasses();
+        restoreAllCollapsed();
+        scheduleScan(60);
+    });
     bindCheckbox('tt_pb_flush_save', 'flushSaveOnHide', () => {
         if (!getSettings().flushSaveOnHide) clearChatDirty();
     });
@@ -3126,7 +3242,7 @@ async function init() {
     }
 
     scheduleDraftRecoveryCheck(900);
-    console.log(`[轻舟-TT] v2.3.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[轻舟-TT] v2.3.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {

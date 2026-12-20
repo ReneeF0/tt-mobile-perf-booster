@@ -1,5 +1,5 @@
 /* ==========================================================================
-   轻舟 · TT 性能助手 (Qingzhou TT) v2.3.0 - TauriTavern (iOS / Android / Desktop) 专属轻量性能助手
+   轻舟 · TT 性能助手 (Qingzhou TT) v2.3.1 - TauriTavern (iOS / Android / Desktop) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
@@ -21,6 +21,22 @@ body.tt-pb-drawer-fast #user_avatar_block > .avatar-container {
     contain: layout style;
 }
 
+
+
+/* 0.2 闭合顶栏抽屉显存/排版隔离（仅当 TT 原生「后台面板自动冻结」未开启时生效；
+   严格限定 .closedDrawer:not(.openDrawer)，点开抽屉瞬间即解除，绝不干扰世界书或任何打开状态滚动） */
+body.tt-pb-closed-drawer-iso #left-nav-panel.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #rm_api_block.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #AdvancedFormatting.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #WorldInfo.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #user-settings-block.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #Backgrounds.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #rm_extensions_block.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #PersonaManagement.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #right-nav-panel.closedDrawer:not(.openDrawer),
+body.tt-pb-closed-drawer-iso #rm_ch_create_block.closedDrawer:not(.openDrawer) {
+    content-visibility: hidden !important;
+}
 
 /* 0.5 温和 GPU 降温（默认关闭，用户按需开启；绝不修改 --SmartThemeBlurStrength、字体大小或展开动画） */
 body.tt-pb-gpu-cool #bg1,
