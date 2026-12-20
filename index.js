@@ -8,6 +8,7 @@ const DEFAULT_SETTINGS = {
     gentleGpuCool: false,
     offscreenFloorCool: true,
     flushSaveOnHide: true,
+    streamDraftGuard: true,
     wakeLockOnGen: true,
     collapseOldIframes: true,
     collapseOldHtml: true,
@@ -333,9 +334,11 @@ function isThirdPartyPlaceholder(el) {
     return cls.includes('cocktail')
         || cls.includes('baibai')
         || cls.includes('st-mate')
+        || /(?:^|\s)stm-/.test(cls)
         || cls.includes('placeholder')
         || id.includes('cocktail')
-        || id.includes('baibai');
+        || id.includes('baibai')
+        || id.startsWith('stm-');
 }
 
 function wakeUpIframeOnExpand(iframe) {
@@ -704,7 +707,7 @@ export async function registerChatSurface() {
 }
 
 // ----------------------------------------------------------------------------
-// 模块 B：生成态防误折保护（仅延迟旧楼收起，零 CSS 干扰）
+// 模块 B：生成态防误折保护 & 流式草稿会话联动（仅延迟旧楼收起，零 CSS 干扰）
 // ----------------------------------------------------------------------------
 function resetGenerationState() {
     isGenerating = false;
@@ -715,9 +718,12 @@ function resetGenerationState() {
     }
 }
 
-function onGenerationStart() {
+function onGenerationStart(type, _options, dryRun) {
+    if (dryRun === true) return;
+    const genType = typeof type === 'string' ? type : 'normal';
     isGenerating = true;
     acquireGenWakeLock();
+    beginStreamDraftSession(genType);
     if (genWatchdogTimer) clearTimeout(genWatchdogTimer);
     genWatchdogTimer = setTimeout(() => {
         genWatchdogTimer = null;
@@ -728,8 +734,9 @@ function onGenerationStart() {
 
 function onGenerationEnd() {
     resetGenerationState();
+    finalizeStreamDraftSnapshot();
     markChatDirty();
-    // 生成结束后立即兜底落盘一次，防止刚生成完立刻切后台丢最新一条
+    // 生成结束后立即兜底落盘一次，并在真正存盘成功后才清除本地防丢草稿
     setTimeout(() => flushSaveIfDirty(true), 120);
     scheduleScan(750);
     setTimeout(syncOffscreenFloorCool, 800);
@@ -1573,6 +1580,9 @@ function coolOffscreenFloor(mes) {
 
     mes.classList.add(OFFSCREEN_CLASS);
 
+    // 若该楼层已被砚台「流畅渲染引擎」休眠（content-visibility: auto），不再重复遍历动画与 SVG
+    if (mes.classList.contains('stm-mes-hibernate')) return;
+
     // 暂停该屏外楼层内正在运行的无限循环 CSS/Web 动画
     try {
         if (typeof mes.getAnimations === 'function') {
@@ -1774,6 +1784,7 @@ function classifyAnimRegion(el, hostIframe = null) {
     if (el.closest('#top-bar, #top-settings-holder')) return '顶栏/抽屉';
     if (el.closest('#bg1, #bg_custom')) return '背景层';
     if (el.closest('#sheld, #form_sheld')) return '聊天主框';
+    if (el.closest('[class*="stm-"], [id^="stm-"]')) return '砚台界面';
     return '界面/脚本浮层';
 }
 
@@ -1878,8 +1889,8 @@ function collectAccessibleDocuments() {
 
 function isDecorativeOverlayCanvas(cv) {
     if (!cv || !cv.isConnected || isInsideSelfPanel(cv)) return false;
-    // 排除 Live2D / VRM / 立绘等角色模型画布，绝不误伤
-    if (cv.closest?.('[id*="live2d" i], [class*="live2d" i], [id*="vrm" i], [class*="vrm" i], #expression-holder, #visual-novel-wrapper')) {
+    // 排除 Live2D / VRM / 立绘模型及砚台界面容器画布，绝不误伤
+    if (cv.closest?.('[id*="live2d" i], [class*="live2d" i], [id*="vrm" i], [class*="vrm" i], #expression-holder, #visual-novel-wrapper, [id^="stm-"], [class*="stm-"]')) {
         return false;
     }
     if (manuallyPausedCanvases.has(cv)) return true;
@@ -2289,13 +2300,30 @@ function toggleAnimManagerBox() {
 
 
 // ----------------------------------------------------------------------------
-// 模块 F：切后台秒存防丢消息（变动标记+冷却） & 生成期防息屏（零定时、不碰音频）
+// 模块 F：切后台秒存防丢消息（变动标记+冷却）、生成期防息屏（自动礼让砚台）
+//         & 流式防丢草稿与一键补回（零定时器，1.8秒节流同步暂存）
 // ----------------------------------------------------------------------------
 let chatDirty = false;
 let isFlushingSave = false;
 let lastFlushSaveTs = 0;
 let wakeLockSentinel = null;
 const FLUSH_SAVE_COOLDOWN_MS = 3500;
+
+const STREAM_DRAFT_KEY = 'qingzhou_tt_stream_draft_v1';
+const STREAM_DRAFT_BAR_ID = 'tt_pb_draft_bar';
+const STREAM_DRAFT_THROTTLE_MS = 1800;
+const STREAM_DRAFT_MAX_CHARS = 160000;
+const STREAM_DRAFT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+let activeDraftSession = null;
+let lastDraftWriteTs = 0;
+let draftCheckTimer = null;
+
+function isStMateKeepAliveActive() {
+    const ctx = getContextSafe();
+    const sm = ctx?.extensionSettings?.st_mate;
+    return Boolean(sm && sm.shellEnabled && sm.keepAliveDuringGeneration);
+}
 
 function markChatDirty() {
     chatDirty = true;
@@ -2305,9 +2333,418 @@ function clearChatDirty() {
     chatDirty = false;
 }
 
+function getCurrentChatIdentity(ctx = getContextSafe()) {
+    if (!ctx) return null;
+    const isGroup = ctx.groupId !== undefined && ctx.groupId !== null && String(ctx.groupId) !== '';
+    const hasChar = ctx.characterId !== undefined && ctx.characterId !== null && String(ctx.characterId) !== '';
+    const chatId = typeof ctx.getCurrentChatId === 'function'
+        ? String(ctx.getCurrentChatId() || '')
+        : String(ctx.chatId || '');
+    if (!isGroup && !hasChar && !chatId) return null;
+
+    const ownerKey = isGroup ? `g:${ctx.groupId}` : `c:${ctx.characterId ?? ''}`;
+    const charName = isGroup
+        ? (ctx.name2 || 'AI')
+        : (ctx.characters?.[ctx.characterId]?.name || ctx.name2 || 'AI');
+    return {
+        chatKey: `${ownerKey}::${chatId}`,
+        charName: String(charName || 'AI'),
+    };
+}
+
+function readStreamDraft() {
+    try {
+        const raw = window.localStorage?.getItem(STREAM_DRAFT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed.text !== 'string' || !parsed.chatKey) return null;
+        if (Date.now() - (Number(parsed.updatedAt) || 0) > STREAM_DRAFT_MAX_AGE_MS) {
+            window.localStorage.removeItem(STREAM_DRAFT_KEY);
+            return null;
+        }
+        return parsed;
+    } catch (_) {
+        return null;
+    }
+}
+
+function writeStreamDraft(payload) {
+    if (!payload || !payload.chatKey || typeof payload.text !== 'string') return;
+    const trimmed = payload.text.trim();
+    if (trimmed.length < 4) return;
+    try {
+        const safePayload = {
+            chatKey: String(payload.chatKey),
+            charName: String(payload.charName || 'AI'),
+            genType: String(payload.genType || 'normal'),
+            genStartChatLen: Number(payload.genStartChatLen) || 0,
+            text: payload.text.length > STREAM_DRAFT_MAX_CHARS
+                ? payload.text.slice(0, STREAM_DRAFT_MAX_CHARS)
+                : payload.text,
+            reasoning: typeof payload.reasoning === 'string' && payload.reasoning
+                ? payload.reasoning.slice(0, 40000)
+                : '',
+            status: payload.status === 'completed' ? 'completed' : 'streaming',
+            updatedAt: Date.now(),
+        };
+        window.localStorage?.setItem(STREAM_DRAFT_KEY, JSON.stringify(safePayload));
+        lastDraftWriteTs = safePayload.updatedAt;
+    } catch (_) {}
+}
+
+function clearStreamDraft(expectedChatKey = null) {
+    try {
+        if (expectedChatKey) {
+            const cur = readStreamDraft();
+            if (cur && cur.chatKey !== expectedChatKey) return;
+        }
+        window.localStorage?.removeItem(STREAM_DRAFT_KEY);
+    } catch (_) {}
+}
+
+function removeStreamDraftBar() {
+    document.getElementById(STREAM_DRAFT_BAR_ID)?.remove();
+}
+
+function beginStreamDraftSession(genType = 'normal') {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.streamDraftGuard) {
+        activeDraftSession = null;
+        return;
+    }
+    // 跳过后台静默摘要、替写用户输入等非角色回复任务
+    if (genType === 'quiet' || genType === 'impersonate') {
+        activeDraftSession = null;
+        return;
+    }
+    const ctx = getContextSafe();
+    const idInfo = getCurrentChatIdentity(ctx);
+    if (!idInfo) {
+        activeDraftSession = null;
+        return;
+    }
+    removeStreamDraftBar();
+    activeDraftSession = {
+        chatKey: idInfo.chatKey,
+        charName: idInfo.charName,
+        genType,
+        genStartChatLen: Array.isArray(ctx?.chat) ? ctx.chat.length : 0,
+        text: '',
+        reasoning: '',
+        finalized: false,
+    };
+    lastDraftWriteTs = 0;
+}
+
+function onStreamTokenReceived(payload) {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.streamDraftGuard) return;
+    if (!activeDraftSession) {
+        if (!isGenerating) return;
+        beginStreamDraftSession('normal');
+        if (!activeDraftSession) return;
+    }
+
+    let incoming = '';
+    if (typeof payload === 'string') {
+        incoming = payload;
+    } else if (payload && typeof payload === 'object') {
+        incoming = typeof payload.text === 'string'
+            ? payload.text
+            : (typeof payload.mes === 'string' ? payload.mes : '');
+        if (typeof payload.reasoning === 'string' && payload.reasoning) {
+            activeDraftSession.reasoning = payload.reasoning;
+        }
+    }
+    if (!incoming) return;
+
+    activeDraftSession.text = incoming;
+    const now = Date.now();
+    if (now - lastDraftWriteTs >= STREAM_DRAFT_THROTTLE_MS) {
+        writeStreamDraft({
+            ...activeDraftSession,
+            status: 'streaming',
+        });
+    }
+}
+
+function flushActiveStreamDraftNow(status = 'streaming') {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.streamDraftGuard || !activeDraftSession) return;
+    if (activeDraftSession.text && activeDraftSession.text.trim().length >= 4) {
+        writeStreamDraft({
+            ...activeDraftSession,
+            status,
+        });
+    }
+}
+
+function finalizeStreamDraftSnapshot() {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.streamDraftGuard) {
+        activeDraftSession = null;
+        return;
+    }
+    const ctx = getContextSafe();
+    const idInfo = getCurrentChatIdentity(ctx);
+    const chatArr = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const lastMsg = chatArr.length > 0 ? chatArr[chatArr.length - 1] : null;
+
+    if (lastMsg && !lastMsg.is_user && !lastMsg.is_system && typeof lastMsg.mes === 'string' && lastMsg.mes.trim().length >= 4) {
+        const base = activeDraftSession || (idInfo ? {
+            chatKey: idInfo.chatKey,
+            charName: lastMsg.name || idInfo.charName,
+            genType: 'normal',
+            genStartChatLen: Math.max(0, chatArr.length - 1),
+        } : null);
+        if (base) {
+            writeStreamDraft({
+                ...base,
+                charName: lastMsg.name || base.charName,
+                text: lastMsg.mes,
+                reasoning: typeof lastMsg.extra?.reasoning === 'string' ? lastMsg.extra.reasoning : (activeDraftSession?.reasoning || ''),
+                status: 'completed',
+            });
+        }
+    } else if (activeDraftSession && activeDraftSession.text.trim().length >= 4) {
+        writeStreamDraft({
+            ...activeDraftSession,
+            status: 'completed',
+        });
+    }
+    activeDraftSession = null;
+}
+
+function isDraftAlreadyInChat(draft, chatArr) {
+    if (!draft || !Array.isArray(chatArr) || chatArr.length === 0) return false;
+    const target = draft.text.trim();
+    if (target.length < 4) return true;
+    const headLen = Math.min(80, target.length);
+    const targetHead = target.slice(0, headLen);
+
+    const startIdx = Math.max(0, chatArr.length - 3);
+    for (let i = chatArr.length - 1; i >= startIdx; i--) {
+        const msg = chatArr[i];
+        if (!msg || msg.is_user) continue;
+        const candidates = [];
+        if (typeof msg.mes === 'string') candidates.push(msg.mes);
+        if (Array.isArray(msg.swipes)) {
+            for (const sw of msg.swipes) {
+                if (typeof sw === 'string') candidates.push(sw);
+            }
+        }
+        for (const c of candidates) {
+            const ct = c.trim();
+            if (!ct) continue;
+            if (ct === target) return true;
+            if (ct.startsWith(targetHead) && ct.length >= Math.floor(target.length * 0.9)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function formatDraftAge(updatedAt) {
+    const sec = Math.max(0, Math.floor((Date.now() - (Number(updatedAt) || 0)) / 1000));
+    if (sec < 60) return '刚刚';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} 分钟前`;
+    const hr = Math.floor(min / 60);
+    return `${hr} 小时前`;
+}
+
+async function copyTextWithFallback(text) {
+    try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (_) {}
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function recoverStreamDraftToChat(draft) {
+    const ctx = getContextSafe();
+    if (!ctx || !Array.isArray(ctx.chat)) {
+        if (window.toastr) window.toastr.warning('当前聊天尚未就绪，请先点「复制原文」备份。');
+        return;
+    }
+    const curId = getCurrentChatIdentity(ctx);
+    if (!curId || curId.chatKey !== draft.chatKey) {
+        if (window.toastr) window.toastr.warning('当前已切换到其他聊天，请切回原聊天再补回或先复制原文。');
+        return;
+    }
+
+    if (isDraftAlreadyInChat(draft, ctx.chat)) {
+        clearStreamDraft(draft.chatKey);
+        removeStreamDraftBar();
+        if (window.toastr) window.toastr.info('该回复已在当前聊天记录中，已自动清除草稿。');
+        return;
+    }
+
+    const text = draft.text;
+    const lastMsg = ctx.chat.length > 0 ? ctx.chat[ctx.chat.length - 1] : null;
+    let pushedNew = false;
+    let newMsg = null;
+
+    if (
+        draft.genType === 'continue'
+        && lastMsg && !lastMsg.is_user && !lastMsg.is_system
+        && typeof lastMsg.mes === 'string'
+        && text.startsWith(lastMsg.mes.trim().slice(0, Math.min(40, lastMsg.mes.trim().length)))
+    ) {
+        lastMsg.mes = text;
+        if (Array.isArray(lastMsg.swipes) && lastMsg.swipes.length > 0) {
+            const sIdx = Number.isInteger(lastMsg.swipe_id) ? lastMsg.swipe_id : 0;
+            lastMsg.swipes[sIdx] = text;
+        }
+    } else if (
+        draft.genType === 'swipe'
+        && lastMsg && !lastMsg.is_user && !lastMsg.is_system
+        && ctx.chat.length === draft.genStartChatLen
+    ) {
+        if (!Array.isArray(lastMsg.swipes)) {
+            lastMsg.swipes = [lastMsg.mes || ''];
+        }
+        lastMsg.swipes.push(text);
+        lastMsg.swipe_id = lastMsg.swipes.length - 1;
+        lastMsg.mes = text;
+        if (Array.isArray(lastMsg.swipe_info)) {
+            lastMsg.swipe_info.push({ send_date: new Date().toISOString() });
+        }
+    } else {
+        newMsg = {
+            name: draft.charName || curId.charName || 'AI',
+            is_user: false,
+            is_system: false,
+            send_date: new Date().toISOString(),
+            mes: text,
+            swipes: [text],
+            swipe_id: 0,
+            extra: draft.reasoning ? { reasoning: draft.reasoning } : {},
+        };
+        ctx.chat.push(newMsg);
+        pushedNew = true;
+    }
+
+    try {
+        const saveFn = typeof ctx.saveChatConditional === 'function'
+            ? ctx.saveChatConditional
+            : (typeof ctx.saveChat === 'function' ? ctx.saveChat : null);
+        if (saveFn) {
+            await saveFn.call(ctx);
+        }
+        const env = detectEnv();
+        if (!env.isBoundedSurface && pushedNew && typeof ctx.addOneMessage === 'function') {
+            ctx.addOneMessage(newMsg);
+        } else if (typeof ctx.reloadCurrentChat === 'function') {
+            await ctx.reloadCurrentChat();
+        }
+        clearStreamDraft(draft.chatKey);
+        removeStreamDraftBar();
+        if (window.toastr) {
+            const tailTip = draft.status === 'streaming'
+                ? '已补回中断内容并存盘，点原生「继续」即可接着写！'
+                : '已补回未落盘的完整回复并存盘！';
+            window.toastr.success(tailTip);
+        }
+    } catch (err) {
+        console.warn('[轻舟] recoverStreamDraftToChat failed:', err);
+        if (window.toastr) window.toastr.error('自动写入失败，已保留草稿，请先点「复制原文」。');
+    }
+}
+
+function showStreamDraftRecoveryBar(draft) {
+    removeStreamDraftBar();
+    const title = draft.status === 'streaming' ? '⛵ 发现流式中断草稿' : '⛵ 发现未落盘回复';
+    const cleanText = draft.text.replace(/\s+/g, ' ').trim();
+    const preview = cleanText.length <= 72
+        ? cleanText
+        : `${cleanText.slice(0, 34)} …… ${cleanText.slice(-30)}`;
+
+    const bar = document.createElement('div');
+    bar.id = STREAM_DRAFT_BAR_ID;
+    bar.className = 'tt-pb-draft-bar';
+    bar.innerHTML = `
+        <div class="tt-pb-draft-head">
+            <span>${title}</span>
+            <span class="tt-pb-draft-meta">${escapeHtml(draft.charName)} · 约 ${draft.text.length} 字 · ${formatDraftAge(draft.updatedAt)}</span>
+        </div>
+        <div class="tt-pb-draft-preview">${escapeHtml(preview)}</div>
+        <div class="tt-pb-draft-actions">
+            <button type="button" class="tt-pb-draft-btn primary" data-act="recover">一键补回楼层</button>
+            <button type="button" class="tt-pb-draft-btn" data-act="copy">复制原文</button>
+            <button type="button" class="tt-pb-draft-btn" data-act="discard">丢弃</button>
+        </div>
+    `;
+
+    bar.querySelector('[data-act="recover"]')?.addEventListener('click', () => recoverStreamDraftToChat(draft));
+    bar.querySelector('[data-act="copy"]')?.addEventListener('click', async () => {
+        const ok = await copyTextWithFallback(draft.text);
+        if (window.toastr) {
+            if (ok) window.toastr.success(`已复制草稿原文（约 ${draft.text.length} 字）。`);
+            else window.toastr.warning('当前环境不支持自动剪贴板，请直接点「一键补回楼层」。');
+        }
+    });
+    bar.querySelector('[data-act="discard"]')?.addEventListener('click', () => {
+        clearStreamDraft(draft.chatKey);
+        removeStreamDraftBar();
+    });
+
+    document.body.appendChild(bar);
+}
+
+function checkStreamDraftRecovery() {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.streamDraftGuard || isGenerating) {
+        removeStreamDraftBar();
+        return;
+    }
+    const draft = readStreamDraft();
+    if (!draft) {
+        removeStreamDraftBar();
+        return;
+    }
+    const ctx = getContextSafe();
+    const curId = getCurrentChatIdentity(ctx);
+    if (!curId || curId.chatKey !== draft.chatKey) {
+        removeStreamDraftBar();
+        return;
+    }
+    if (isDraftAlreadyInChat(draft, ctx.chat)) {
+        clearStreamDraft(draft.chatKey);
+        removeStreamDraftBar();
+        return;
+    }
+    showStreamDraftRecoveryBar(draft);
+}
+
+function scheduleDraftRecoveryCheck(delay = 500) {
+    if (draftCheckTimer) clearTimeout(draftCheckTimer);
+    draftCheckTimer = setTimeout(() => {
+        draftCheckTimer = null;
+        checkStreamDraftRecovery();
+    }, delay);
+}
+
 function flushSaveIfDirty(forceImmediate = false) {
     const cfg = getSettings();
-    if (!cfg.enabled || !cfg.flushSaveOnHide) return;
+    const shouldSave = Boolean(cfg.enabled && (cfg.flushSaveOnHide || cfg.streamDraftGuard));
+    if (!shouldSave) return;
     if (!chatDirty || isFlushingSave) return;
 
     const now = Date.now();
@@ -2324,17 +2761,34 @@ function flushSaveIfDirty(forceImmediate = false) {
         : (typeof ctx.saveChat === 'function' ? ctx.saveChat : null);
     if (!saveFn) return;
 
+    const savedChatKey = getCurrentChatIdentity(ctx)?.chatKey || null;
     chatDirty = false;
     isFlushingSave = true;
     lastFlushSaveTs = now;
     try {
         const res = saveFn.call(ctx);
-        if (res && typeof res.finally === 'function') {
-            res.finally(() => { isFlushingSave = false; });
+        if (res && typeof res.then === 'function') {
+            res.then(() => {
+                // 仅在存盘 Promise 真正成功后清除“已完成”草稿，根治生成完立刻刷新丢失问题
+                const d = readStreamDraft();
+                if (d && d.status === 'completed' && (!savedChatKey || d.chatKey === savedChatKey)) {
+                    clearStreamDraft(d.chatKey);
+                }
+            }).catch(() => {
+                // 存盘失败时保留草稿并恢复 dirty 标记，供切后台/重进兜底
+                chatDirty = true;
+            }).finally(() => {
+                isFlushingSave = false;
+            });
         } else {
+            const d = readStreamDraft();
+            if (d && d.status === 'completed' && (!savedChatKey || d.chatKey === savedChatKey)) {
+                clearStreamDraft(d.chatKey);
+            }
             isFlushingSave = false;
         }
     } catch (_) {
+        chatDirty = true;
         isFlushingSave = false;
     }
 }
@@ -2342,6 +2796,8 @@ function flushSaveIfDirty(forceImmediate = false) {
 async function acquireGenWakeLock() {
     const cfg = getSettings();
     if (!cfg.enabled || !cfg.wakeLockOnGen) return;
+    // 若用户已在砚台内主动开启「生成中后台防断连」，礼让屏幕常亮锁避免重复申请
+    if (isStMateKeepAliveActive()) return;
     if (document.visibilityState !== 'visible') return;
     if (!navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
     if (wakeLockSentinel && !wakeLockSentinel.released) return;
@@ -2368,6 +2824,10 @@ function releaseGenWakeLock() {
 }
 
 function onPageHideOrBackground() {
+    // 正在流式吐字时立刻同步把最新文本写入本地草稿（毫秒级同步落盘）
+    if (isGenerating) {
+        flushActiveStreamDraftNow('streaming');
+    }
     // 仅在聊天确实有未落盘变动时触发一次存盘，绝不碰任何音频/媒体播放
     flushSaveIfDirty(false);
     releaseGenWakeLock();
@@ -2415,7 +2875,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.2.4</span>
+                <span class="tt-pb-env-tag">v2.3.0</span>
             </div>
 
             <div class="tt-pb-card">
@@ -2426,6 +2886,7 @@ function buildSettingsPanel() {
                 ${toggleRow('tt_pb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
                 ${toggleRow('tt_pb_offscreen_cool', '屏外楼层毛玻璃与动画减负', cfg.offscreenFloorCool)}
                 ${toggleRow('tt_pb_flush_save', '切后台秒存防丢消息', cfg.flushSaveOnHide)}
+                ${toggleRow('tt_pb_stream_draft', '流式防丢草稿（中断一键补回）', cfg.streamDraftGuard)}
                 ${toggleRow('tt_pb_wake_lock', '生成期防息屏', cfg.wakeLockOnGen)}
                 ${toggleRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
                 ${toggleRow('tt_pb_collapse_html', '收起旧楼纯 HTML 状态栏', cfg.collapseOldHtml)}
@@ -2504,6 +2965,15 @@ function buildSettingsPanel() {
     bindCheckbox('tt_pb_offscreen_cool', 'offscreenFloorCool', syncOffscreenFloorCool);
     bindCheckbox('tt_pb_flush_save', 'flushSaveOnHide', () => {
         if (!getSettings().flushSaveOnHide) clearChatDirty();
+    });
+    bindCheckbox('tt_pb_stream_draft', 'streamDraftGuard', () => {
+        if (!getSettings().streamDraftGuard) {
+            activeDraftSession = null;
+            clearStreamDraft();
+            removeStreamDraftBar();
+        } else {
+            scheduleDraftRecoveryCheck(150);
+        }
     });
     bindCheckbox('tt_pb_wake_lock', 'wakeLockOnGen', () => {
         if (!getSettings().wakeLockOnGen) releaseGenWakeLock();
@@ -2608,6 +3078,8 @@ async function init() {
         if (event_types.GENERATION_STARTED) {
             eventSource.on(event_types.GENERATION_STARTED, onGenerationStart);
         }
+        const streamTokenEvent = event_types.STREAM_TOKEN_RECEIVED || 'stream_token_received';
+        eventSource.on(streamTokenEvent, onStreamTokenReceived);
         if (event_types.GENERATION_ENDED) {
             eventSource.on(event_types.GENERATION_ENDED, onGenerationEnd);
         }
@@ -2630,12 +3102,15 @@ async function init() {
             eventSource.on(event_types.CHAT_CHANGED, () => {
                 clearChatDirty();
                 pruneDetachedManualAnims();
+                removeStreamDraftBar();
+                scheduleDraftRecoveryCheck(500);
             });
         }
         if (event_types.CHAT_LOADED) {
             eventSource.on(event_types.CHAT_LOADED, () => {
                 clearChatDirty();
                 pruneDetachedManualAnims();
+                scheduleDraftRecoveryCheck(500);
             });
         }
     }
@@ -2650,7 +3125,8 @@ async function init() {
         setTimeout(syncOffscreenFloorCool, 700);
     }
 
-    console.log(`[轻舟-TT] v2.2.4 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    scheduleDraftRecoveryCheck(900);
+    console.log(`[轻舟-TT] v2.3.0 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
