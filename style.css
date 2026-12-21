@@ -1,5 +1,5 @@
 /* ==========================================================================
-   轻舟 · TT 性能助手 (Qingzhou TT) v2.3.1 - TauriTavern (iOS / Android / Desktop) 专属轻量性能助手
+   轻舟 · TT 性能助手 (Qingzhou TT) v2.3.2 - TauriTavern (iOS / Android / Desktop) 专属轻量性能助手
    铁律：100% 仅作用于 .tt-pb-* 自身元素，绝不修改任何宿主/美化主题 CSS！
    ========================================================================== */
 
@@ -661,4 +661,102 @@ body.tt-pb-gpu-cool #chat .mes_block {
 
 .tt-pb-draft-btn:active {
     opacity: 0.65;
+}
+
+/* 本地存储只读体检与安全单条清理面板（默认隐藏，零常驻开销） */
+.tt-pb-storage-box {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.07);
+    border: 1px solid rgba(150, 150, 150, 0.24);
+    font-size: 0.84em;
+    line-height: 1.5;
+}
+
+.tt-pb-storage-box.open {
+    display: flex;
+}
+
+.tt-pb-storage-list {
+    max-height: 240px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 3px;
+}
+
+.tt-pb-storage-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(128, 128, 128, 0.09);
+}
+
+.tt-pb-storage-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.tt-pb-storage-key {
+    font-family: monospace;
+    font-size: 0.88em;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+}
+
+.tt-pb-storage-size {
+    font-size: 0.82em;
+    opacity: 0.78;
+    white-space: nowrap;
+}
+
+.tt-pb-storage-preview {
+    display: none;
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: rgba(128, 128, 128, 0.14);
+    font-family: monospace;
+    font-size: 0.8em;
+    line-height: 1.4;
+    word-break: break-all;
+    max-height: 92px;
+    overflow-y: auto;
+}
+
+.tt-pb-storage-preview.open {
+    display: block;
+}
+
+.tt-pb-lock-badge {
+    font-size: 0.78em;
+    opacity: 0.7;
+    white-space: nowrap;
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid rgba(150, 150, 150, 0.28);
+}
+
+.tt-pb-mini-btn.danger {
+    border-color: rgba(239, 68, 68, 0.75) !important;
+    background: rgba(239, 68, 68, 0.16) !important;
+}
+
+.tt-pb-stats-inline-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
 }

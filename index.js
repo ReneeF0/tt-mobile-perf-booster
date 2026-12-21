@@ -1362,6 +1362,230 @@ function extractExtensionLabel(el) {
     return describeEl(el);
 }
 
+// ---------- 本地存储（localStorage / IndexedDB）只读体检与安全单条清理 ----------
+const STORAGE_NON_LATIN1_RE = /[^\u0000-\u00ff]/;
+const PROTECTED_STORAGE_KEY_RE = /^(?:tt:|tauritavern|chat_virtualization|qingzhou_|tt_perf_|st_mobile_perf_|st_mate|stm[_-]|sillytavern|navlock|power_user|movingui|color_scheme|chat_display|theme|language|locale|account|csrf|auth|token|secret|api[_-]|oai[_-]|preset|character|chat_|world[_-]|persona|extensions_settings|settings|ui_|sidebar|drawer|last_)/i;
+const deletedStorageUndoStack = [];
+let pendingDelStorageKey = null;
+let pendingDelStorageTimer = null;
+
+function formatStorageBytes(bytes) {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function isProtectedStorageKey(key) {
+    if (!key) return true;
+    return PROTECTED_STORAGE_KEY_RE.test(String(key));
+}
+
+function readLocalStorageSnapshot() {
+    const env = detectEnv();
+    const isWebKitQuota = env.isIOS || /Macintosh|Mac OS X/i.test(navigator.userAgent || '');
+    const quotaBytes = isWebKitQuota ? (5 * 1024 * 1024) : (10 * 1024 * 1024);
+    const charge = isWebKitQuota
+        ? (text) => text.length * (STORAGE_NON_LATIN1_RE.test(text) ? 2 : 1)
+        : (text) => text.length * 2;
+
+    const entries = [];
+    let usedBytes = 0;
+    try {
+        const storage = window.localStorage;
+        if (storage) {
+            for (let i = 0; i < storage.length; i++) {
+                const key = storage.key(i);
+                if (typeof key !== 'string') continue;
+                const val = storage.getItem(key) ?? '';
+                const bytes = charge(key) + charge(val);
+                usedBytes += bytes;
+                entries.push({
+                    key,
+                    bytes,
+                    len: val.length,
+                    protected: isProtectedStorageKey(key),
+                });
+            }
+        }
+    } catch (_) {}
+
+    entries.sort((a, b) => (b.bytes - a.bytes) || a.key.localeCompare(b.key));
+    const ratio = quotaBytes > 0 ? (usedBytes / quotaBytes) : 0;
+    return { usedBytes, quotaBytes, ratio, entries };
+}
+
+async function listIndexedDbNamesSafe() {
+    try {
+        if (window.indexedDB && typeof window.indexedDB.databases === 'function') {
+            const dbs = await window.indexedDB.databases();
+            return dbs
+                .map((d) => d && typeof d.name === 'string' ? d.name : '')
+                .filter(Boolean)
+                .sort((a, b) => a.localeCompare(b));
+        }
+    } catch (_) {}
+    return null;
+}
+
+async function renderStorageInspectorBox(forceOpen = true, preserveScroll = false) {
+    const box = document.getElementById('tt_pb_storage_box');
+    if (!box) return;
+    const prevScrollTop = preserveScroll ? (box.querySelector('.tt-pb-storage-list')?.scrollTop || 0) : 0;
+    if (forceOpen) box.classList.add('open');
+
+    const snap = readLocalStorageSnapshot();
+    const pct = Math.min(100, (snap.ratio * 100)).toFixed(1);
+    const levelBadge = snap.ratio >= 0.85 ? '🔴 接近上限' : (snap.ratio >= 0.6 ? '⚠️ 偏高' : '✅ 充裕');
+    const topEntries = snap.entries.slice(0, 30);
+
+    const rowsHtml = topEntries.length > 0
+        ? topEntries.map((item, idx) => {
+            const lockOrDel = item.protected
+                ? '<span class="tt-pb-lock-badge" title="核心配置已锁定，防止误删">🔒 保护</span>'
+                : `<button type="button" class="tt-pb-mini-btn tt-pb-st-del" data-idx="${idx}">删</button>`;
+            return `
+                <div class="tt-pb-storage-item" data-idx="${idx}">
+                    <div class="tt-pb-storage-row">
+                        <span class="tt-pb-storage-key" title="${escapeHtml(item.key)}">${escapeHtml(item.key)}</span>
+                        <span class="tt-pb-storage-size">${formatStorageBytes(item.bytes)}</span>
+                        <div class="tt-pb-anim-ops">
+                            <button type="button" class="tt-pb-mini-btn tt-pb-st-prev" data-idx="${idx}">预览</button>
+                            ${lockOrDel}
+                        </div>
+                    </div>
+                    <div class="tt-pb-storage-preview" data-prev-idx="${idx}"></div>
+                </div>
+            `;
+        }).join('')
+        : '<div class="tt-pb-hint">当前本地存储为空。</div>';
+
+    const undoCount = deletedStorageUndoStack.length;
+    const undoBtnHtml = undoCount > 0
+        ? `<button id="tt_pb_storage_undo" type="button" class="tt-pb-action-btn tt-pb-btn-active">↩ 撤销刚删 (${undoCount})</button>`
+        : '';
+
+    box.innerHTML = [
+        `<div>💾 网页本地存储：<b>${formatStorageBytes(snap.usedBytes)}</b> / ${formatStorageBytes(snap.quotaBytes)}（${pct}% ${levelBadge} ｜ 共 ${snap.entries.length} 项）</div>`,
+        `<div id="tt_pb_idb_line" class="tt-pb-hint">IndexedDB（仅只读查看）：读取中…</div>`,
+        `<div class="tt-pb-hint">说明：聊天记录、角色卡、世界书与预设均存在应用文件中，不在此处。系统/轻舟/砚台核心键已自动上锁；非锁定项仅支持单条二次确认删除，删错可随时点「撤销」。</div>`,
+        `<div class="tt-pb-storage-list">${rowsHtml}</div>`,
+        `<div class="tt-pb-btn-grid">
+            ${undoBtnHtml}
+            <button id="tt_pb_storage_refresh" type="button" class="tt-pb-action-btn">重新读取</button>
+            <button id="tt_pb_storage_close" type="button" class="tt-pb-action-btn${undoCount === 0 ? '' : ' tt-pb-span-2'}">收起存储明细</button>
+        </div>`,
+    ].join('');
+
+    if (preserveScroll && prevScrollTop > 0) {
+        const listEl = box.querySelector('.tt-pb-storage-list');
+        if (listEl) listEl.scrollTop = prevScrollTop;
+    }
+
+    // 异步只读显示 IndexedDB 名称列表（绝不执行任何删除）
+    listIndexedDbNamesSafe().then((dbNames) => {
+        const idbEl = document.getElementById('tt_pb_idb_line');
+        if (!idbEl) return;
+        if (dbNames === null) {
+            idbEl.textContent = 'IndexedDB（仅只读查看）：当前 WebView 不支持枚举数据库列表。';
+        } else if (dbNames.length === 0) {
+            idbEl.textContent = 'IndexedDB（仅只读查看）：当前无索引数据库。';
+        } else {
+            const shown = dbNames.slice(0, 8).join('、');
+            const more = dbNames.length > 8 ? ` 等共 ${dbNames.length} 个` : `（共 ${dbNames.length} 个）`;
+            idbEl.textContent = `IndexedDB（仅只读查看）：${shown}${more}`;
+        }
+    });
+
+    // 预览单条内容（只读，最多展示前 260 字符）
+    box.querySelectorAll('.tt-pb-st-prev').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.idx, 10);
+            const item = topEntries[idx];
+            if (!item) return;
+            const prevEl = box.querySelector(`.tt-pb-storage-preview[data-prev-idx="${idx}"]`);
+            if (!prevEl) return;
+            if (prevEl.classList.contains('open')) {
+                prevEl.classList.remove('open');
+                btn.textContent = '预览';
+                return;
+            }
+            let raw = '';
+            try { raw = window.localStorage?.getItem(item.key) ?? ''; } catch (_) {}
+            const clip = raw.length > 260 ? `${raw.slice(0, 260)} ……（共 ${raw.length} 字符）` : (raw || '(空)');
+            prevEl.textContent = clip;
+            prevEl.classList.add('open');
+            btn.textContent = '收起';
+        });
+    });
+
+    // 单条二次确认安全删除（自动压入内存撤销栈，绝不批量删）
+    box.querySelectorAll('.tt-pb-st-del').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.idx, 10);
+            const item = topEntries[idx];
+            if (!item || item.protected) return;
+
+            if (pendingDelStorageKey !== item.key) {
+                // 复位其他按钮
+                box.querySelectorAll('.tt-pb-st-del.danger').forEach((other) => {
+                    other.classList.remove('danger');
+                    other.textContent = '删';
+                });
+                pendingDelStorageKey = item.key;
+                btn.classList.add('danger');
+                btn.textContent = '确认?';
+                if (pendingDelStorageTimer) clearTimeout(pendingDelStorageTimer);
+                pendingDelStorageTimer = setTimeout(() => {
+                    pendingDelStorageKey = null;
+                    btn.classList.remove('danger');
+                    btn.textContent = '删';
+                }, 5000);
+                return;
+            }
+
+            // 第二次点击确认：先备份原值到撤销栈，再删除单条
+            pendingDelStorageKey = null;
+            if (pendingDelStorageTimer) {
+                clearTimeout(pendingDelStorageTimer);
+                pendingDelStorageTimer = null;
+            }
+            try {
+                const backupVal = window.localStorage?.getItem(item.key);
+                if (backupVal !== null && backupVal !== undefined) {
+                    deletedStorageUndoStack.push({ key: item.key, value: backupVal });
+                    if (deletedStorageUndoStack.length > 15) deletedStorageUndoStack.shift();
+                }
+                window.localStorage?.removeItem(item.key);
+                if (window.toastr) {
+                    window.toastr.success(`已删除「${item.key}」（释放 ${formatStorageBytes(item.bytes)}），可随时点「撤销刚删」恢复。`);
+                }
+            } catch (_) {
+                if (window.toastr) window.toastr.error('删除失败，该键可能受浏览器保护。');
+            }
+            renderStorageInspectorBox(true, true);
+            refreshStatsUI();
+        });
+    });
+
+    document.getElementById('tt_pb_storage_undo')?.addEventListener('click', () => {
+        const last = deletedStorageUndoStack.pop();
+        if (!last) return;
+        try {
+            window.localStorage?.setItem(last.key, last.value);
+            if (window.toastr) window.toastr.success(`已无损恢复「${last.key}」！`);
+        } catch (_) {
+            deletedStorageUndoStack.push(last);
+            if (window.toastr) window.toastr.error('恢复失败：本地存储空间不足。');
+        }
+        renderStorageInspectorBox(true, true);
+        refreshStatsUI();
+    });
+
+    document.getElementById('tt_pb_storage_refresh')?.addEventListener('click', () => renderStorageInspectorBox(true, true));
+    document.getElementById('tt_pb_storage_close')?.addEventListener('click', () => box.classList.remove('open'));
+}
+
 function refreshStatsUI() {
     const box = document.getElementById('tt_pb_stats_box');
     if (!box) return;
@@ -1421,13 +1645,28 @@ function refreshStatsUI() {
         ? `<div class="tt-pb-hint">TT 原生防爆状态：虚拟化 <b>${env.isBoundedSurface ? '已开 ✅' : '未开 ⚠️'}</b> ｜ 后台面板冻结 <b>${panelRtOn ? '已开 ✅' : '未开（已由轻舟代为隔离）'}</b>${parkedTtIframes > 0 ? ` ｜ 驻留旧框架 <b>${parkedTtIframes}</b>` : ''}</div>`
         : '';
 
+    const lsSnap = readLocalStorageSnapshot();
+    const lsPct = Math.min(100, lsSnap.ratio * 100).toFixed(1);
+    const lsBadge = lsSnap.ratio >= 0.85 ? '🔴将满' : (lsSnap.ratio >= 0.6 ? '⚠️偏高' : '✅充裕');
+    const lsHtml = `<div class="tt-pb-stats-inline-row"><span>本地存储：<b>${formatStorageBytes(lsSnap.usedBytes)}</b> / ${formatStorageBytes(lsSnap.quotaBytes)}（${lsPct}% ${lsBadge}）</span><button id="tt_pb_btn_open_storage" type="button" class="tt-pb-mini-btn">查看明细</button></div>`;
+
     box.innerHTML = [
         `<div>页面总 DOM 节点：<b>${domNodes}</b>${domWarn}</div>`,
         `<div>已挂载楼层：<b>${renderedMes}</b> 楼 ｜ 活动 iframe：<b>${activeIframes}</b> ｜ 已收起：<b>${collapsedCount}</b></div>`,
         `<div>载入楼层${windowNote}：<b>${chatArr.length}</b> 楼 ｜ 隐藏 Swipe：<b>${hiddenSwipes}</b> 条</div>`,
+        lsHtml,
         ttStatusHtml,
         extHtml ? `<div class="tt-pb-section-title">🔌 单个拓展/浮层 DOM 排行 Top 8</div><ul class="tt-pb-top-list">${extHtml}</ul>` : '',
     ].join('');
+
+    document.getElementById('tt_pb_btn_open_storage')?.addEventListener('click', () => {
+        const sbox = document.getElementById('tt_pb_storage_box');
+        if (sbox && sbox.classList.contains('open')) {
+            sbox.classList.remove('open');
+        } else {
+            renderStorageInspectorBox(true, false);
+        }
+    });
 }
 
 async function cleanHiddenSwipes(btnEl) {
@@ -2985,7 +3224,7 @@ function buildSettingsPanel() {
         <div class="tt-pb-settings-group">
             <div class="tt-pb-env-bar">
                 <span><span class="tt-pb-env-dot"></span><b>${hostLabel}</b> · ${osLabel}</span>
-                <span class="tt-pb-env-tag">v2.3.1</span>
+                <span class="tt-pb-env-tag">v2.3.2</span>
             </div>
 
             <div class="tt-pb-card">
@@ -3021,6 +3260,7 @@ function buildSettingsPanel() {
             </div>
 
             <div id="tt_pb_stats_box" class="tt-pb-stats-card">点击「刷新诊断」查看当前 DOM 状态</div>
+            <div id="tt_pb_storage_box" class="tt-pb-storage-box"></div>
             <div id="tt_pb_anim_box" class="tt-pb-anim-box"></div>
             <div id="tt_pb_regex_audit_box" class="tt-pb-regex-audit-box"></div>
 
@@ -3242,7 +3482,7 @@ async function init() {
     }
 
     scheduleDraftRecoveryCheck(900);
-    console.log(`[轻舟-TT] v2.3.1 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
+    console.log(`[轻舟-TT] v2.3.2 已加载 (Tauri=${env.isTauri}, Bounded=${env.isBoundedSurface}, iOS=${env.isIOS})`);
 }
 
 function bootstrap() {
