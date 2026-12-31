@@ -1,6 +1,6 @@
 const MODULE_NAME = 'tt_perf_booster';
 const PANEL_ID = 'tt_pb_settings_panel';
-const VERSION = '2.4.1';
+const VERSION = '2.4.3';
 
 const DEFAULT_SETTINGS = {
     enabled: true,
@@ -8,12 +8,10 @@ const DEFAULT_SETTINGS = {
     noopDomGuard: true,
     gentleGpuCool: false,
     offscreenFloorCool: true,
-    resumeWakeRepaint: true,
     streamCoolShield: true,
-    longInputOptimize: true,
+    composerSmoothGuard: true,
     styleDedupeAndPin: true,
     iosAntiOom: true,
-    bgMemorySlim: true,
     flushSaveOnHide: true,
     streamDraftGuard: true,
     wakeLockOnGen: true,
@@ -204,7 +202,6 @@ function applyBodyClasses() {
     const active = !!cfg.enabled;
     document.body.classList.toggle('tt-pb-drawer-fast', active && !!cfg.drawerInstantScroll);
     document.body.classList.toggle('tt-pb-gpu-cool', active && !!cfg.gentleGpuCool);
-    document.body.classList.toggle('tt-pb-long-input', active && !!cfg.longInputOptimize);
     document.body.classList.toggle('tt-pb-bar-line', cfg.collapseBarStyle === 'line');
     if (!active || !cfg.streamCoolShield || !isGenerating) {
         document.body.classList.remove('tt-pb-streaming-cool');
@@ -214,7 +211,7 @@ function applyBodyClasses() {
     document.body.classList.toggle('tt-pb-media-clamp', active && !!cfg.iosAntiOom);
     syncNoopGuardState();
     syncOffscreenFloorCool();
-    syncLongInputOptimize();
+    syncComposerSmoothGuard();
     syncFloorZeroStylePin();
     if (!active || !cfg.styleDedupeAndPin) {
         restoreDedupedStyles();
@@ -863,12 +860,11 @@ export async function registerChatSurface() {
 }
 
 // ----------------------------------------------------------------------------
-// 模块 G：样式净荷（重复 <style> 静默去重 + 第 0 楼全局美化守护）& 长文输入防卡手
+// 模块 G：样式净荷（重复 <style> 静默去重 + 第 0 楼全局美化守护）
 // ----------------------------------------------------------------------------
 const FLOOR0_PIN_ID = 'tt_pb_floor0_style_pin';
 let cachedFloor0ChatKey = '';
 let cachedFloor0Css = '';
-let longInputBound = false;
 
 function extractSafeCssFromRawMes(raw) {
     if (typeof raw !== 'string' || !/<style\b/i.test(raw)) return '';
@@ -991,62 +987,151 @@ function restoreDedupedStyles() {
     });
 }
 
-function applySpellcheckGuardToTextarea(ta) {
-    if (!ta || ta.tagName !== 'TEXTAREA') return;
-    const isTarget = ta.id === 'send_textarea' || ta.classList?.contains('edit_textarea');
-    if (!isTarget) return;
-    const len = (ta.value || '').length;
-    if (len >= 400) {
-        if (!ta.hasAttribute('data-tt-pb-spell-orig')) {
-            ta.setAttribute('data-tt-pb-spell-orig', JSON.stringify([
-                ta.getAttribute('spellcheck'),
-                ta.getAttribute('autocorrect'),
-                ta.getAttribute('autocapitalize'),
-            ]));
-        }
+
+// ----------------------------------------------------------------------------
+// 模块 H：长文输入防卡手（纯内存 WeakMap 追踪，焦点与高度/内容双判，零 DOM 属性污染）
+// ----------------------------------------------------------------------------
+const composerSavedAttrs = new WeakMap();
+const activeGuardedComposers = new Set();
+const COMPOSER_CLASS = 'tt-pb-composer-smooth';
+const COMPOSER_MARKUP_RE = /[<>{}\[\]`]|[A-Za-z]{4,}/;
+let composerGuardBound = false;
+let composerInputTimer = 0;
+
+function isTargetChatComposer(el) {
+    if (!el || el.nodeType !== 1 || el.tagName !== 'TEXTAREA') return false;
+    return el.id === 'send_textarea'
+        || Boolean(el.classList?.contains('edit_textarea'))
+        || Boolean(el.classList?.contains('reasoning_edit_textarea'));
+}
+
+function shouldGuardComposer(ta) {
+    const val = typeof ta.value === 'string' ? ta.value : '';
+    if (val.length >= 260) return true;
+    if ((ta.scrollHeight || 0) >= 140) return true;
+    const isEditBox = ta.classList?.contains('edit_textarea') || ta.classList?.contains('reasoning_edit_textarea');
+    if (isEditBox && val.length >= 120 && COMPOSER_MARKUP_RE.test(val)) return true;
+    return false;
+}
+
+function applyComposerSmooth(ta, focusedNow) {
+    if (!ta || !ta.isConnected) return;
+    if (!composerSavedAttrs.has(ta)) {
+        composerSavedAttrs.set(ta, {
+            propSpellcheck: ta.spellcheck,
+            attrSpellcheck: ta.getAttribute('spellcheck'),
+            attrAutocorrect: ta.getAttribute('autocorrect'),
+            attrAutocapitalize: ta.getAttribute('autocapitalize'),
+        });
+    }
+    try {
         ta.spellcheck = false;
         ta.setAttribute('spellcheck', 'false');
         ta.setAttribute('autocorrect', 'off');
         ta.setAttribute('autocapitalize', 'off');
-    } else if (len < 300 && ta.hasAttribute('data-tt-pb-spell-orig')) {
-        restoreSpellcheckGuardOnTextarea(ta);
+    } catch (_) {}
+    ta.classList.toggle(COMPOSER_CLASS, Boolean(focusedNow));
+    activeGuardedComposers.add(ta);
+}
+
+function restoreComposerSmooth(ta) {
+    if (!ta) return;
+    activeGuardedComposers.delete(ta);
+    ta.classList?.remove(COMPOSER_CLASS);
+    const saved = composerSavedAttrs.get(ta);
+    if (!saved) return;
+    composerSavedAttrs.delete(ta);
+    try {
+        if (saved.attrSpellcheck === null) ta.removeAttribute('spellcheck');
+        else ta.setAttribute('spellcheck', saved.attrSpellcheck);
+        if (saved.attrAutocorrect === null) ta.removeAttribute('autocorrect');
+        else ta.setAttribute('autocorrect', saved.attrAutocorrect);
+        if (saved.attrAutocapitalize === null) ta.removeAttribute('autocapitalize');
+        else ta.setAttribute('autocapitalize', saved.attrAutocapitalize);
+        ta.spellcheck = Boolean(saved.propSpellcheck);
+    } catch (_) {}
+}
+
+function pruneDetachedComposers() {
+    for (const ta of Array.from(activeGuardedComposers)) {
+        if (!ta || !ta.isConnected) activeGuardedComposers.delete(ta);
     }
 }
 
-function restoreSpellcheckGuardOnTextarea(ta) {
-    if (!ta || !ta.hasAttribute('data-tt-pb-spell-orig')) return;
-    try {
-        const orig = JSON.parse(ta.getAttribute('data-tt-pb-spell-orig') || '[]');
-        const keys = ['spellcheck', 'autocorrect', 'autocapitalize'];
-        for (let i = 0; i < 3; i++) {
-            if (orig[i] == null) ta.removeAttribute(keys[i]);
-            else ta.setAttribute(keys[i], orig[i]);
+function restoreAllGuardedComposers() {
+    if (composerInputTimer) {
+        clearTimeout(composerInputTimer);
+        composerInputTimer = 0;
+    }
+    for (const ta of Array.from(activeGuardedComposers)) {
+        restoreComposerSmooth(ta);
+    }
+    activeGuardedComposers.clear();
+}
+
+function evaluateComposerEl(ta, focusedNow) {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.composerSmoothGuard || !isTargetChatComposer(ta)) return;
+    pruneDetachedComposers();
+    if (shouldGuardComposer(ta)) {
+        applyComposerSmooth(ta, focusedNow);
+    } else if (activeGuardedComposers.has(ta)) {
+        const val = typeof ta.value === 'string' ? ta.value : '';
+        if (val.length < 180 && (ta.scrollHeight || 0) < 120) {
+            restoreComposerSmooth(ta);
+        } else {
+            ta.classList.toggle(COMPOSER_CLASS, Boolean(focusedNow));
         }
-        ta.spellcheck = orig[0] !== 'false';
-    } catch (_) {}
-    ta.removeAttribute('data-tt-pb-spell-orig');
+    }
 }
 
-function onLongInputEvent(e) {
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.longInputOptimize) return;
-    applySpellcheckGuardToTextarea(e?.target);
+function onComposerFocusIn(e) {
+    const ta = e?.target;
+    if (!isTargetChatComposer(ta)) return;
+    evaluateComposerEl(ta, true);
 }
 
-function syncLongInputOptimize() {
+function onComposerFocusOut(e) {
+    const ta = e?.target;
+    if (!isTargetChatComposer(ta)) return;
+    ta.classList?.remove(COMPOSER_CLASS);
+    if (activeGuardedComposers.has(ta)) {
+        const val = typeof ta.value === 'string' ? ta.value : '';
+        if (val.length < 180 && (ta.scrollHeight || 0) < 120) {
+            restoreComposerSmooth(ta);
+        }
+    }
+}
+
+function onComposerInput(e) {
+    const ta = e?.target;
+    if (!isTargetChatComposer(ta)) return;
+    if (composerInputTimer) clearTimeout(composerInputTimer);
+    composerInputTimer = setTimeout(() => {
+        composerInputTimer = 0;
+        if (ta.isConnected) {
+            evaluateComposerEl(ta, document.activeElement === ta);
+        }
+    }, 240);
+}
+
+function syncComposerSmoothGuard() {
     const cfg = getSettings();
-    const shouldRun = Boolean(cfg.enabled && cfg.longInputOptimize);
-    if (shouldRun && !longInputBound) {
-        longInputBound = true;
-        document.addEventListener('focusin', onLongInputEvent, true);
-        document.addEventListener('input', onLongInputEvent, true);
-        const sendTa = document.getElementById('send_textarea');
-        if (sendTa) applySpellcheckGuardToTextarea(sendTa);
-    } else if (!shouldRun && longInputBound) {
-        longInputBound = false;
-        document.removeEventListener('focusin', onLongInputEvent, true);
-        document.removeEventListener('input', onLongInputEvent, true);
-        document.querySelectorAll('[data-tt-pb-spell-orig]').forEach(restoreSpellcheckGuardOnTextarea);
+    const shouldRun = Boolean(cfg.enabled && cfg.composerSmoothGuard);
+    if (shouldRun && !composerGuardBound) {
+        composerGuardBound = true;
+        document.addEventListener('focusin', onComposerFocusIn, true);
+        document.addEventListener('focusout', onComposerFocusOut, true);
+        document.addEventListener('input', onComposerInput, { capture: true, passive: true });
+        if (isTargetChatComposer(document.activeElement)) {
+            evaluateComposerEl(document.activeElement, true);
+        }
+    } else if (!shouldRun && composerGuardBound) {
+        composerGuardBound = false;
+        document.removeEventListener('focusin', onComposerFocusIn, true);
+        document.removeEventListener('focusout', onComposerFocusOut, true);
+        document.removeEventListener('input', onComposerInput, true);
+        restoreAllGuardedComposers();
     }
 }
 
@@ -1152,7 +1237,6 @@ function onGenerationStart(type, _options, dryRun) {
     if (genType === 'quiet' || genType === 'impersonate') return;
     isGenerating = true;
     lastStreamTokenAt = Date.now();
-    cancelBgMemorySlim(true);
 
     const cfg = getSettings();
     if (cfg.enabled && cfg.streamCoolShield) {
@@ -2107,8 +2191,6 @@ let lastScannedAnimGroups = [];
 
 const TRANSPARENT_1PX_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 const offscreenReleasedImgs = new WeakMap();
-const bgReleasedImgs = new Map();
-let bgSlimTimer = null;
 
 function isImageProtectedFromRelease(img) {
     if (!img || img.nodeType !== 1) return true;
@@ -2168,7 +2250,7 @@ function releaseImagesInFloor(mes, storeMap) {
         let imgMap = storeMap.get(mes);
         for (let i = 0; i < imgs.length; i++) {
             const img = imgs[i];
-            if ((imgMap && imgMap.has(img)) || bgReleasedImgs.has(img)) continue;
+            if (imgMap && imgMap.has(img)) continue;
             const saved = releaseSingleImageBitmap(img);
             if (!saved) continue;
             if (!imgMap) {
@@ -2190,41 +2272,6 @@ function restoreImagesInFloor(mes, storeMap) {
     storeMap.delete(mes);
 }
 
-function scheduleBgMemorySlim() {
-    cancelBgMemorySlim(false);
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.bgMemorySlim || isGenerating) return;
-    bgSlimTimer = setTimeout(() => {
-        bgSlimTimer = null;
-        if (document.visibilityState !== 'hidden' || isGenerating) return;
-        const c = getSettings();
-        if (!c.enabled || !c.bgMemorySlim) return;
-        document.body.classList.add('tt-pb-bg-slim');
-        try {
-            const imgs = document.querySelectorAll('#chat .mes_text img, #chat .mes_media_wrapper img');
-            for (let i = 0; i < imgs.length; i++) {
-                const img = imgs[i];
-                if (bgReleasedImgs.has(img)) continue;
-                const saved = releaseSingleImageBitmap(img);
-                if (saved) bgReleasedImgs.set(img, saved);
-            }
-        } catch (_) {}
-    }, 3000);
-}
-
-function cancelBgMemorySlim(restoreNow = true) {
-    if (bgSlimTimer) {
-        clearTimeout(bgSlimTimer);
-        bgSlimTimer = null;
-    }
-    document.body.classList.remove('tt-pb-bg-slim');
-    if (restoreNow && bgReleasedImgs.size > 0) {
-        for (const [img, saved] of bgReleasedImgs.entries()) {
-            restoreSingleImageBitmap(img, saved);
-        }
-        bgReleasedImgs.clear();
-    }
-}
 
 function hasSvgSmilAnimation(svg) {
     if (!svg || typeof svg.pauseAnimations !== 'function') return false;
@@ -3386,231 +3433,11 @@ function releaseGenWakeLock() {
     }
 }
 
-// ----------------------------------------------------------------------------
-// 模块 H：切回前台自动唤醒防白屏（全通路捕获 + 三拍补帧 + 1帧脏区强刷 + 跨帧滚动唤醒）
-// ----------------------------------------------------------------------------
-const RESUME_WAKE_OVERLAY_ID = 'tt_pb_wake_repaint_layer';
-const RESUME_AWAY_MIN_MS = 1200;
-const RESUME_WAKE_COOLDOWN_MS = 650;
-
-let lastAwayTs = 0;
-let lastWakeRunTs = 0;
-let wakeTimers = [];
-let wakeRafId = 0;
-let wakeScrollRafId = 0;
-let wakeOverlayRafId = 0;
-let wakeOverlayFallbackTimer = 0;
-let wakeUserAbortBound = false;
-let isUserTouchingWake = false;
-
-function removeWakeOverlay() {
-    if (wakeOverlayRafId) {
-        cancelAnimationFrame(wakeOverlayRafId);
-        wakeOverlayRafId = 0;
-    }
-    if (wakeOverlayFallbackTimer) {
-        clearTimeout(wakeOverlayFallbackTimer);
-        wakeOverlayFallbackTimer = 0;
-    }
-    document.getElementById(RESUME_WAKE_OVERLAY_ID)?.remove();
-}
-
-function onWakeUserTouch() {
-    isUserTouchingWake = true;
-    cancelResumeWakeSequence();
-}
-
-function bindWakeUserAbort() {
-    if (wakeUserAbortBound) return;
-    wakeUserAbortBound = true;
-    window.addEventListener('pointerdown', onWakeUserTouch, { capture: true, passive: true });
-    window.addEventListener('touchstart', onWakeUserTouch, { capture: true, passive: true });
-}
-
-function unbindWakeUserAbort() {
-    if (!wakeUserAbortBound) return;
-    wakeUserAbortBound = false;
-    window.removeEventListener('pointerdown', onWakeUserTouch, { capture: true });
-    window.removeEventListener('touchstart', onWakeUserTouch, { capture: true });
-}
-
-function cancelResumeWakeSequence() {
-    for (let i = 0; i < wakeTimers.length; i++) {
-        clearTimeout(wakeTimers[i]);
-    }
-    wakeTimers = [];
-    if (wakeRafId) {
-        cancelAnimationFrame(wakeRafId);
-        wakeRafId = 0;
-    }
-    if (wakeScrollRafId) {
-        cancelAnimationFrame(wakeScrollRafId);
-        wakeScrollRafId = 0;
-    }
-    removeWakeOverlay();
-    unbindWakeUserAbort();
-}
-
-function markPageAway() {
-    if (!lastAwayTs) lastAwayTs = Date.now();
-    cancelResumeWakeSequence();
-}
-
-function flashInvisibleDirtyOverlay() {
-    removeWakeOverlay();
-    if (document.visibilityState === 'hidden') return;
-    try {
-        const host = document.documentElement || document.body;
-        if (!host) return;
-        const overlay = document.createElement('div');
-        overlay.id = RESUME_WAKE_OVERLAY_ID;
-        overlay.setAttribute('aria-hidden', 'true');
-        overlay.style.cssText = 'position:fixed;inset:0;width:100vw;height:100dvh;pointer-events:none;z-index:2147483640;background:rgba(128,128,128,0.004);contain:strict;';
-        host.appendChild(overlay);
-        if (typeof requestAnimationFrame === 'function') {
-            wakeOverlayRafId = requestAnimationFrame(() => {
-                wakeOverlayRafId = requestAnimationFrame(() => {
-                    wakeOverlayRafId = 0;
-                    removeWakeOverlay();
-                });
-            });
-        }
-        wakeOverlayFallbackTimer = setTimeout(() => {
-            wakeOverlayFallbackTimer = 0;
-            removeWakeOverlay();
-        }, 64);
-    } catch (_) {
-        removeWakeOverlay();
-    }
-}
-
-function isEditableFocusedNow() {
-    const ae = document.activeElement;
-    if (!ae || ae === document.body) return false;
-    const tag = ae.tagName;
-    return tag === 'TEXTAREA' || tag === 'INPUT' || Boolean(ae.isContentEditable);
-}
-
-function nudgeChatScrollOnce() {
-    if (isGenerating || isUserTouchingWake || document.visibilityState === 'hidden' || isEditableFocusedNow()) return;
-    const chat = document.getElementById('chat');
-    if (!chat) return;
-    try {
-        const maxScroll = Math.max(0, (chat.scrollHeight || 0) - (chat.clientHeight || 0));
-        if (maxScroll >= 2) {
-            const origTop = chat.scrollTop || 0;
-            const delta = origTop >= 1 ? -1 : 1;
-            const nudgedTop = Math.max(0, Math.min(maxScroll, origTop + delta));
-            if (nudgedTop !== origTop) {
-                const prevBehavior = chat.style.scrollBehavior;
-                const prevAnchor = chat.style.overflowAnchor;
-                chat.style.scrollBehavior = 'auto';
-                chat.style.overflowAnchor = 'none';
-                chat.scrollTop = nudgedTop;
-                const restore = () => {
-                    wakeScrollRafId = 0;
-                    try {
-                        if (!isUserTouchingWake && Math.abs((chat.scrollTop || 0) - nudgedTop) <= 1.5) {
-                            chat.scrollTop = origTop;
-                        }
-                        chat.style.scrollBehavior = prevBehavior;
-                        chat.style.overflowAnchor = prevAnchor;
-                        chat.dispatchEvent(new Event('scroll'));
-                    } catch (_) {}
-                };
-                if (typeof requestAnimationFrame === 'function') {
-                    wakeScrollRafId = requestAnimationFrame(restore);
-                } else {
-                    setTimeout(restore, 16);
-                }
-                return;
-            }
-        }
-        chat.dispatchEvent(new Event('scroll'));
-    } catch (_) {}
-}
-
-function reconcileHostRuntimes() {
-    try { window.__TAURITAVERN_EMBEDDED_RUNTIME__?.reconcile?.(); } catch (_) {}
-    try { window.__TAURITAVERN_PANEL_RUNTIME__?.reconcile?.(); } catch (_) {}
-}
-
-function triggerResumeWakeRepaint(force = false) {
-    const cfg = getSettings();
-    if (!cfg.enabled || !cfg.resumeWakeRepaint) return;
-    if (document.visibilityState === 'hidden') return;
-
-    const now = Date.now();
-    const awayMs = lastAwayTs > 0 ? (now - lastAwayTs) : 0;
-    if (!force && awayMs < RESUME_AWAY_MIN_MS) return;
-    if (now - lastWakeRunTs < RESUME_WAKE_COOLDOWN_MS) return;
-
-    lastAwayTs = 0;
-    lastWakeRunTs = now;
-    isUserTouchingWake = false;
-    cancelResumeWakeSequence();
-    bindWakeUserAbort();
-
-    const beat0 = () => {
-        wakeRafId = 0;
-        if (document.visibilityState === 'hidden' || isUserTouchingWake) return;
-        flashInvisibleDirtyOverlay();
-        reconcileHostRuntimes();
-    };
-    if (typeof requestAnimationFrame === 'function') {
-        wakeRafId = requestAnimationFrame(beat0);
-    } else {
-        wakeTimers.push(setTimeout(beat0, 16));
-    }
-
-    wakeTimers.push(setTimeout(() => {
-        if (document.visibilityState === 'hidden' || isUserTouchingWake) return;
-        flashInvisibleDirtyOverlay();
-        nudgeChatScrollOnce();
-        reconcileHostRuntimes();
-        syncOffscreenFloorCool();
-    }, 160));
-
-    wakeTimers.push(setTimeout(() => {
-        if (document.visibilityState === 'hidden' || isUserTouchingWake) return;
-        flashInvisibleDirtyOverlay();
-        unbindWakeUserAbort();
-    }, 380));
-}
-
-function onWindowBlurForWake() {
-    setTimeout(() => {
-        if (document.activeElement && document.activeElement.tagName === 'IFRAME') return;
-        markPageAway();
-    }, 0);
-}
-
-function onWindowFocusForWake() {
-    if (document.visibilityState === 'hidden') return;
-    cancelBgMemorySlim(true);
-    triggerResumeWakeRepaint(false);
-}
-
-function onPageShowForWake(e) {
-    if (document.visibilityState === 'hidden') return;
-    cancelBgMemorySlim(true);
-    triggerResumeWakeRepaint(Boolean(e && e.persisted));
-}
-
-function onLifecycleResumeForWake() {
-    if (document.visibilityState === 'hidden') return;
-    cancelBgMemorySlim(true);
-    triggerResumeWakeRepaint(true);
-}
-
 function onPageHideOrBackground() {
-    markPageAway();
     if (isGenerating) {
         keepAliveHiddenAt = Date.now();
         flushActiveStreamDraftNow('streaming');
         startBgPulseWorker();
-    } else {
-        scheduleBgMemorySlim();
     }
     flushSaveIfDirty(false);
     releaseGenWakeLock();
@@ -3620,9 +3447,7 @@ function onVisibilityChangeForSaveAndWake() {
     if (document.visibilityState === 'hidden') {
         onPageHideOrBackground();
     } else if (document.visibilityState === 'visible') {
-        cancelBgMemorySlim(true);
-        stopBgPulseWorker();
-        triggerResumeWakeRepaint(false);
+            stopBgPulseWorker();
         if (isGenerating) {
             acquireGenWakeLock();
             const hiddenDur = keepAliveHiddenAt > 0 ? (Date.now() - keepAliveHiddenAt) : 0;
@@ -3724,9 +3549,8 @@ function buildSettingsPanel() {
                     ${switchRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
                     ${switchRow('tt_pb_noop_guard', '防插件空转拦截', cfg.noopDomGuard)}
                     ${switchRow('tt_pb_offscreen_cool', '屏外楼层减负', cfg.offscreenFloorCool)}
-                    ${switchRow('tt_pb_resume_wake', '切回自动唤醒防白屏', cfg.resumeWakeRepaint)}
                     ${switchRow('tt_pb_stream_cool', '流式吐字期降温护盾', cfg.streamCoolShield)}
-                    ${switchRow('tt_pb_long_input', '长文输入防卡手', cfg.longInputOptimize)}
+                    ${switchRow('tt_pb_composer_smooth', '长文输入防卡手', cfg.composerSmoothGuard)}
                     ${switchRow('tt_pb_style_pin', '重复样式净荷与首楼守护', cfg.styleDedupeAndPin)}
                     ${switchRow('tt_pb_gpu_cool', '温和 GPU 降温', cfg.gentleGpuCool)}
                 </div>
@@ -3739,7 +3563,6 @@ function buildSettingsPanel() {
                 </button>
                 <div class="tt-pb-card-body">
                     ${switchRow('tt_pb_ios_anti_oom', 'iOS 抗闪退内存释放', cfg.iosAntiOom)}
-                    ${switchRow('tt_pb_bg_slim', '切后台显存瘦身', cfg.bgMemorySlim)}
                     ${switchRow('tt_pb_collapse_iframes', '收起旧楼 iframe', cfg.collapseOldIframes)}
                     ${switchRow('tt_pb_collapse_html', '收起旧楼状态栏', cfg.collapseOldHtml)}
                     <div class="tt-pb-row">
@@ -3847,22 +3670,17 @@ function buildSettingsPanel() {
         if (!next) {
             releaseGenWakeLock();
             stopNoAudioKeepAlive();
-            cancelBgMemorySlim(true);
-            cancelResumeWakeSequence();
-        }
+                }
         scheduleScan(50);
     });
     bindSwitch('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
     bindSwitch('tt_pb_noop_guard', 'noopDomGuard', applyBodyClasses);
     bindSwitch('tt_pb_offscreen_cool', 'offscreenFloorCool', syncOffscreenFloorCool);
-    bindSwitch('tt_pb_resume_wake', 'resumeWakeRepaint', (next) => {
-        if (!next) cancelResumeWakeSequence();
-    });
+    bindSwitch('tt_pb_composer_smooth', 'composerSmoothGuard', syncComposerSmoothGuard);
     bindSwitch('tt_pb_stream_cool', 'streamCoolShield', () => {
         const c = getSettings();
         document.body.classList.toggle('tt-pb-streaming-cool', Boolean(c.enabled && c.streamCoolShield && isGenerating));
     });
-    bindSwitch('tt_pb_long_input', 'longInputOptimize', applyBodyClasses);
     bindSwitch('tt_pb_style_pin', 'styleDedupeAndPin', () => {
         applyBodyClasses();
         if (getSettings().enabled && getSettings().styleDedupeAndPin) dedupeFloorStyles();
@@ -3872,9 +3690,6 @@ function buildSettingsPanel() {
         applyBodyClasses();
         restoreAllCollapsed();
         scheduleScan(60);
-    });
-    bindSwitch('tt_pb_bg_slim', 'bgMemorySlim', () => {
-        if (!getSettings().bgMemorySlim) cancelBgMemorySlim(true);
     });
     bindSwitch('tt_pb_collapse_iframes', 'collapseOldIframes', () => { restoreAllCollapsed(); scheduleScan(50); });
     bindSwitch('tt_pb_collapse_html', 'collapseOldHtml', () => { restoreAllCollapsed(); scheduleScan(50); });
@@ -4043,6 +3858,7 @@ async function init() {
             eventSource.on(event_types.CHAT_CHANGED, () => {
                 clearChatDirty();
                 pruneDetachedManualAnims();
+                pruneDetachedComposers();
                 removeStreamDraftBar();
                 draftBaiBaiDeferCount = 0;
                 scheduleDraftRecoveryCheck(500);
@@ -4060,10 +3876,6 @@ async function init() {
 
     document.addEventListener('visibilitychange', onVisibilityChangeForSaveAndWake);
     window.addEventListener('pagehide', onPageHideOrBackground);
-    window.addEventListener('blur', onWindowBlurForWake);
-    window.addEventListener('focus', onWindowFocusForWake);
-    window.addEventListener('pageshow', onPageShowForWake);
-    document.addEventListener('resume', onLifecycleResumeForWake);
 
     if (!env.isBoundedSurface) {
         scheduleScan(700);

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   轻舟 · TT 性能助手 (Qingzhou TT) v2.4.1 - TauriTavern (iOS / Android / Desktop)
+   轻舟 · TT 性能助手 (Qingzhou TT) v2.4.3 - TauriTavern (iOS / Android / Desktop)
    零毛玻璃滤镜 · 零后台定时轮询 · 零主题字号侵入 · 纯透明楼内融合
    ========================================================================== */
 
@@ -31,11 +31,6 @@ body.tt-pb-closed-drawer-iso #rm_ch_create_block.closedDrawer:not(.openDrawer) {
     content-visibility: hidden !important;
 }
 
-/* 0.3 切后台显存瘦身：后台静止时暂停聊天区动效，零后台 GPU 耗电 */
-body.tt-pb-bg-slim #chat > .mes,
-body.tt-pb-bg-slim #chat > .mes * {
-    animation-play-state: paused !important;
-}
 
 /* 0.4 巨型画布/框架视口限高（防单块超大渲染撑爆移动端显存） */
 body.tt-pb-media-clamp #chat .mes_text :is(iframe, canvas, video) {
@@ -44,9 +39,13 @@ body.tt-pb-media-clamp #chat .mes_text :is(iframe, canvas, video) {
     box-sizing: border-box;
 }
 
-/* 0.5 长文输入防卡手：移除发送框多余过渡 */
-body.tt-pb-long-input #send_textarea {
+
+/* 0.5 长文输入防卡手（仅作用于当前聚焦的长文本输入/编辑框，失焦自动复原） */
+textarea.tt-pb-composer-smooth {
     transition: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow: none !important;
 }
 
 /* 0.6 流式吐字期降温护盾（仅在 AI 正在流式输出时临时减负旧楼，结束即刻恢复全部美化） */
