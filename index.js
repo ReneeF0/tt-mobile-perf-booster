@@ -1,6 +1,6 @@
 const MODULE_NAME = 'tt_perf_booster';
 const PANEL_ID = 'tt_pb_settings_panel';
-const VERSION = '2.4.0';
+const VERSION = '2.4.1';
 
 const DEFAULT_SETTINGS = {
     enabled: true,
@@ -8,6 +8,7 @@ const DEFAULT_SETTINGS = {
     noopDomGuard: true,
     gentleGpuCool: false,
     offscreenFloorCool: true,
+    resumeWakeRepaint: true,
     streamCoolShield: true,
     longInputOptimize: true,
     styleDedupeAndPin: true,
@@ -3385,7 +3386,225 @@ function releaseGenWakeLock() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// 模块 H：切回前台自动唤醒防白屏（全通路捕获 + 三拍补帧 + 1帧脏区强刷 + 跨帧滚动唤醒）
+// ----------------------------------------------------------------------------
+const RESUME_WAKE_OVERLAY_ID = 'tt_pb_wake_repaint_layer';
+const RESUME_AWAY_MIN_MS = 1200;
+const RESUME_WAKE_COOLDOWN_MS = 650;
+
+let lastAwayTs = 0;
+let lastWakeRunTs = 0;
+let wakeTimers = [];
+let wakeRafId = 0;
+let wakeScrollRafId = 0;
+let wakeOverlayRafId = 0;
+let wakeOverlayFallbackTimer = 0;
+let wakeUserAbortBound = false;
+let isUserTouchingWake = false;
+
+function removeWakeOverlay() {
+    if (wakeOverlayRafId) {
+        cancelAnimationFrame(wakeOverlayRafId);
+        wakeOverlayRafId = 0;
+    }
+    if (wakeOverlayFallbackTimer) {
+        clearTimeout(wakeOverlayFallbackTimer);
+        wakeOverlayFallbackTimer = 0;
+    }
+    document.getElementById(RESUME_WAKE_OVERLAY_ID)?.remove();
+}
+
+function onWakeUserTouch() {
+    isUserTouchingWake = true;
+    cancelResumeWakeSequence();
+}
+
+function bindWakeUserAbort() {
+    if (wakeUserAbortBound) return;
+    wakeUserAbortBound = true;
+    window.addEventListener('pointerdown', onWakeUserTouch, { capture: true, passive: true });
+    window.addEventListener('touchstart', onWakeUserTouch, { capture: true, passive: true });
+}
+
+function unbindWakeUserAbort() {
+    if (!wakeUserAbortBound) return;
+    wakeUserAbortBound = false;
+    window.removeEventListener('pointerdown', onWakeUserTouch, { capture: true });
+    window.removeEventListener('touchstart', onWakeUserTouch, { capture: true });
+}
+
+function cancelResumeWakeSequence() {
+    for (let i = 0; i < wakeTimers.length; i++) {
+        clearTimeout(wakeTimers[i]);
+    }
+    wakeTimers = [];
+    if (wakeRafId) {
+        cancelAnimationFrame(wakeRafId);
+        wakeRafId = 0;
+    }
+    if (wakeScrollRafId) {
+        cancelAnimationFrame(wakeScrollRafId);
+        wakeScrollRafId = 0;
+    }
+    removeWakeOverlay();
+    unbindWakeUserAbort();
+}
+
+function markPageAway() {
+    if (!lastAwayTs) lastAwayTs = Date.now();
+    cancelResumeWakeSequence();
+}
+
+function flashInvisibleDirtyOverlay() {
+    removeWakeOverlay();
+    if (document.visibilityState === 'hidden') return;
+    try {
+        const host = document.documentElement || document.body;
+        if (!host) return;
+        const overlay = document.createElement('div');
+        overlay.id = RESUME_WAKE_OVERLAY_ID;
+        overlay.setAttribute('aria-hidden', 'true');
+        overlay.style.cssText = 'position:fixed;inset:0;width:100vw;height:100dvh;pointer-events:none;z-index:2147483640;background:rgba(128,128,128,0.004);contain:strict;';
+        host.appendChild(overlay);
+        if (typeof requestAnimationFrame === 'function') {
+            wakeOverlayRafId = requestAnimationFrame(() => {
+                wakeOverlayRafId = requestAnimationFrame(() => {
+                    wakeOverlayRafId = 0;
+                    removeWakeOverlay();
+                });
+            });
+        }
+        wakeOverlayFallbackTimer = setTimeout(() => {
+            wakeOverlayFallbackTimer = 0;
+            removeWakeOverlay();
+        }, 64);
+    } catch (_) {
+        removeWakeOverlay();
+    }
+}
+
+function isEditableFocusedNow() {
+    const ae = document.activeElement;
+    if (!ae || ae === document.body) return false;
+    const tag = ae.tagName;
+    return tag === 'TEXTAREA' || tag === 'INPUT' || Boolean(ae.isContentEditable);
+}
+
+function nudgeChatScrollOnce() {
+    if (isGenerating || isUserTouchingWake || document.visibilityState === 'hidden' || isEditableFocusedNow()) return;
+    const chat = document.getElementById('chat');
+    if (!chat) return;
+    try {
+        const maxScroll = Math.max(0, (chat.scrollHeight || 0) - (chat.clientHeight || 0));
+        if (maxScroll >= 2) {
+            const origTop = chat.scrollTop || 0;
+            const delta = origTop >= 1 ? -1 : 1;
+            const nudgedTop = Math.max(0, Math.min(maxScroll, origTop + delta));
+            if (nudgedTop !== origTop) {
+                const prevBehavior = chat.style.scrollBehavior;
+                const prevAnchor = chat.style.overflowAnchor;
+                chat.style.scrollBehavior = 'auto';
+                chat.style.overflowAnchor = 'none';
+                chat.scrollTop = nudgedTop;
+                const restore = () => {
+                    wakeScrollRafId = 0;
+                    try {
+                        if (!isUserTouchingWake && Math.abs((chat.scrollTop || 0) - nudgedTop) <= 1.5) {
+                            chat.scrollTop = origTop;
+                        }
+                        chat.style.scrollBehavior = prevBehavior;
+                        chat.style.overflowAnchor = prevAnchor;
+                        chat.dispatchEvent(new Event('scroll'));
+                    } catch (_) {}
+                };
+                if (typeof requestAnimationFrame === 'function') {
+                    wakeScrollRafId = requestAnimationFrame(restore);
+                } else {
+                    setTimeout(restore, 16);
+                }
+                return;
+            }
+        }
+        chat.dispatchEvent(new Event('scroll'));
+    } catch (_) {}
+}
+
+function reconcileHostRuntimes() {
+    try { window.__TAURITAVERN_EMBEDDED_RUNTIME__?.reconcile?.(); } catch (_) {}
+    try { window.__TAURITAVERN_PANEL_RUNTIME__?.reconcile?.(); } catch (_) {}
+}
+
+function triggerResumeWakeRepaint(force = false) {
+    const cfg = getSettings();
+    if (!cfg.enabled || !cfg.resumeWakeRepaint) return;
+    if (document.visibilityState === 'hidden') return;
+
+    const now = Date.now();
+    const awayMs = lastAwayTs > 0 ? (now - lastAwayTs) : 0;
+    if (!force && awayMs < RESUME_AWAY_MIN_MS) return;
+    if (now - lastWakeRunTs < RESUME_WAKE_COOLDOWN_MS) return;
+
+    lastAwayTs = 0;
+    lastWakeRunTs = now;
+    isUserTouchingWake = false;
+    cancelResumeWakeSequence();
+    bindWakeUserAbort();
+
+    const beat0 = () => {
+        wakeRafId = 0;
+        if (document.visibilityState === 'hidden' || isUserTouchingWake) return;
+        flashInvisibleDirtyOverlay();
+        reconcileHostRuntimes();
+    };
+    if (typeof requestAnimationFrame === 'function') {
+        wakeRafId = requestAnimationFrame(beat0);
+    } else {
+        wakeTimers.push(setTimeout(beat0, 16));
+    }
+
+    wakeTimers.push(setTimeout(() => {
+        if (document.visibilityState === 'hidden' || isUserTouchingWake) return;
+        flashInvisibleDirtyOverlay();
+        nudgeChatScrollOnce();
+        reconcileHostRuntimes();
+        syncOffscreenFloorCool();
+    }, 160));
+
+    wakeTimers.push(setTimeout(() => {
+        if (document.visibilityState === 'hidden' || isUserTouchingWake) return;
+        flashInvisibleDirtyOverlay();
+        unbindWakeUserAbort();
+    }, 380));
+}
+
+function onWindowBlurForWake() {
+    setTimeout(() => {
+        if (document.activeElement && document.activeElement.tagName === 'IFRAME') return;
+        markPageAway();
+    }, 0);
+}
+
+function onWindowFocusForWake() {
+    if (document.visibilityState === 'hidden') return;
+    cancelBgMemorySlim(true);
+    triggerResumeWakeRepaint(false);
+}
+
+function onPageShowForWake(e) {
+    if (document.visibilityState === 'hidden') return;
+    cancelBgMemorySlim(true);
+    triggerResumeWakeRepaint(Boolean(e && e.persisted));
+}
+
+function onLifecycleResumeForWake() {
+    if (document.visibilityState === 'hidden') return;
+    cancelBgMemorySlim(true);
+    triggerResumeWakeRepaint(true);
+}
+
 function onPageHideOrBackground() {
+    markPageAway();
     if (isGenerating) {
         keepAliveHiddenAt = Date.now();
         flushActiveStreamDraftNow('streaming');
@@ -3403,6 +3622,7 @@ function onVisibilityChangeForSaveAndWake() {
     } else if (document.visibilityState === 'visible') {
         cancelBgMemorySlim(true);
         stopBgPulseWorker();
+        triggerResumeWakeRepaint(false);
         if (isGenerating) {
             acquireGenWakeLock();
             const hiddenDur = keepAliveHiddenAt > 0 ? (Date.now() - keepAliveHiddenAt) : 0;
@@ -3504,6 +3724,7 @@ function buildSettingsPanel() {
                     ${switchRow('tt_pb_drawer_fast', '顶栏抽屉首滑优化', cfg.drawerInstantScroll)}
                     ${switchRow('tt_pb_noop_guard', '防插件空转拦截', cfg.noopDomGuard)}
                     ${switchRow('tt_pb_offscreen_cool', '屏外楼层减负', cfg.offscreenFloorCool)}
+                    ${switchRow('tt_pb_resume_wake', '切回自动唤醒防白屏', cfg.resumeWakeRepaint)}
                     ${switchRow('tt_pb_stream_cool', '流式吐字期降温护盾', cfg.streamCoolShield)}
                     ${switchRow('tt_pb_long_input', '长文输入防卡手', cfg.longInputOptimize)}
                     ${switchRow('tt_pb_style_pin', '重复样式净荷与首楼守护', cfg.styleDedupeAndPin)}
@@ -3627,12 +3848,16 @@ function buildSettingsPanel() {
             releaseGenWakeLock();
             stopNoAudioKeepAlive();
             cancelBgMemorySlim(true);
+            cancelResumeWakeSequence();
         }
         scheduleScan(50);
     });
     bindSwitch('tt_pb_drawer_fast', 'drawerInstantScroll', applyBodyClasses);
     bindSwitch('tt_pb_noop_guard', 'noopDomGuard', applyBodyClasses);
     bindSwitch('tt_pb_offscreen_cool', 'offscreenFloorCool', syncOffscreenFloorCool);
+    bindSwitch('tt_pb_resume_wake', 'resumeWakeRepaint', (next) => {
+        if (!next) cancelResumeWakeSequence();
+    });
     bindSwitch('tt_pb_stream_cool', 'streamCoolShield', () => {
         const c = getSettings();
         document.body.classList.toggle('tt-pb-streaming-cool', Boolean(c.enabled && c.streamCoolShield && isGenerating));
@@ -3835,6 +4060,10 @@ async function init() {
 
     document.addEventListener('visibilitychange', onVisibilityChangeForSaveAndWake);
     window.addEventListener('pagehide', onPageHideOrBackground);
+    window.addEventListener('blur', onWindowBlurForWake);
+    window.addEventListener('focus', onWindowFocusForWake);
+    window.addEventListener('pageshow', onPageShowForWake);
+    document.addEventListener('resume', onLifecycleResumeForWake);
 
     if (!env.isBoundedSurface) {
         scheduleScan(700);
