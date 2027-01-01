@@ -3,10 +3,10 @@
   "loading_order": 99,
   "requires": [],
   "optional": [],
-  "js": "index.js?v=2.4.4",
-  "css": "style.css?v=2.4.4",
+  "js": "index.js?v=2.4.5",
+  "css": "style.css?v=2.4.5",
   "author": "ReneeF0",
-  "version": "2.4.4",
+  "version": "2.4.5",
   "homePage": "https://github.com/ReneeF0/tt-mobile-perf-booster",
   "auto_update": false,
   "hooks": {

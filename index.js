@@ -1,6 +1,6 @@
 const MODULE_NAME = 'tt_perf_booster';
 const PANEL_ID = 'tt_pb_settings_panel';
-const VERSION = '2.4.4';
+const VERSION = '2.4.5';
 
 const DEFAULT_SETTINGS = {
     enabled: true,
@@ -639,8 +639,19 @@ function restorePlaceholder(placeholder, addRecollapseBar = false) {
     }
 }
 
+let scannedFloorCache = new WeakMap();
+
+function resetScannedFloorCache() {
+    scannedFloorCache = new WeakMap();
+}
+
 function restoreAllCollapsed(scope = document) {
     if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    if (scope === document || scope.id === 'chat') {
+        resetScannedFloorCache();
+    } else {
+        scannedFloorCache.delete(scope);
+    }
     removeRecollapseBars(scope);
     const placeholders = scope.querySelectorAll('.tt-pb-collapsed-box');
     placeholders.forEach((ph) => restorePlaceholder(ph, false));
@@ -807,9 +818,24 @@ function scanOldMessages() {
         const isProtected = !isUser && !Number.isNaN(mesid) && protectedIds.has(mesid);
 
         if (isProtected) {
+            scannedFloorCache.delete(textContainer);
             restoreAllCollapsed(textContainer);
         } else {
+            const cached = scannedFloorCache.get(textContainer);
+            if (
+                cached
+                && cached.count === textContainer.childElementCount
+                && cached.first === textContainer.firstElementChild
+                && cached.last === textContainer.lastElementChild
+            ) {
+                continue;
+            }
             collapseContainerBlocks(textContainer, cfg);
+            scannedFloorCache.set(textContainer, {
+                count: textContainer.childElementCount,
+                first: textContainer.firstElementChild,
+                last: textContainer.lastElementChild,
+            });
         }
     }
 }
@@ -949,30 +975,26 @@ function syncFloorZeroStylePin() {
 function dedupeFloorStyles() {
     const chatEl = document.getElementById('chat');
     if (!chatEl) return;
-    const messages = Array.from(chatEl.querySelectorAll(':scope > .mes'));
-    if (messages.length < 3) return;
+    const allStyles = Array.from(chatEl.querySelectorAll('.mes_text style'));
+    if (allStyles.length < 2) return;
 
     const seenCss = new Set();
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const mes = messages[i];
-        if (mes.getAttribute('mesid') === '0') continue;
-        const styles = mes.querySelectorAll('.mes_text style');
-        if (!styles.length) continue;
-        for (let j = styles.length - 1; j >= 0; j--) {
-            const st = styles[j];
-            const norm = String(st.textContent || '').replace(/\s+/g, ' ').trim();
-            if (norm.length < 48) continue;
-            if (seenCss.has(norm)) {
-                if (!st.disabled) {
-                    st.disabled = true;
-                    st.dataset.ttPbStyleDeduped = '1';
-                }
-            } else {
-                seenCss.add(norm);
-                if (st.dataset.ttPbStyleDeduped === '1') {
-                    st.disabled = false;
-                    delete st.dataset.ttPbStyleDeduped;
-                }
+    for (let i = allStyles.length - 1; i >= 0; i--) {
+        const st = allStyles[i];
+        const mes = st.closest('.mes');
+        if (!mes || mes.getAttribute('mesid') === '0') continue;
+        const norm = String(st.textContent || '').replace(/\s+/g, ' ').trim();
+        if (norm.length < 48) continue;
+        if (seenCss.has(norm)) {
+            if (!st.disabled) {
+                st.disabled = true;
+                st.dataset.ttPbStyleDeduped = '1';
+            }
+        } else {
+            seenCss.add(norm);
+            if (st.dataset.ttPbStyleDeduped === '1') {
+                st.disabled = false;
+                delete st.dataset.ttPbStyleDeduped;
             }
         }
     }
@@ -1263,8 +1285,114 @@ function onGenerationEnd() {
 }
 
 // ----------------------------------------------------------------------------
-// 模块 C：双向正则体检、测速（含柏宝箱 Vue 正则数据层直改兜底）
+// 模块 C：双向正则体检、测速与批量单次保存（异步分片防卡死 + 柏宝箱 Vue 协同）
 // ----------------------------------------------------------------------------
+const REGEX_BASE64_STRIP_RE = /data:[a-zA-Z0-9/+.-]+;base64,[A-Za-z0-9+/=\s]{256,}/g;
+const REGEX_SLICE_BUDGET_MS = 12;
+
+let regexTaskSeq = 0;
+let lastAuditMeta = null;
+let lastBenchState = null;
+let regexTouchedInSession = false;
+
+function yieldToMainThread() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function sanitizeAndClipSampleText(raw, maxLen = 12000) {
+    if (typeof raw !== 'string' || !raw) return '';
+    let text = raw;
+    if (text.length > 512 && text.includes('base64,')) {
+        text = text.replace(REGEX_BASE64_STRIP_RE, '[base64]');
+    }
+    if (text.length <= maxLen) return text;
+    const headLen = Math.floor(maxLen * 0.67);
+    const tailLen = maxLen - headLen;
+    return `${text.slice(0, headLen)}\n${text.slice(-tailLen)}`;
+}
+
+function buildRegexSampleCorpus(ctx, {
+    maxRecentFloors = 50,
+    maxTotalChars = 150000,
+    maxSegChars = 12000,
+    includeDomHtml = true,
+    includeReasoning = true,
+} = {}) {
+    const chatArr = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const totalFloors = chatArr.length;
+    const corpus = [];
+    const sampledFloorIndices = new Set();
+    let totalChars = 0;
+
+    const pushSegment = (raw, cap = maxSegChars) => {
+        if (totalChars >= maxTotalChars) return false;
+        const cleaned = sanitizeAndClipSampleText(raw, cap);
+        if (!cleaned) return false;
+        const remain = maxTotalChars - totalChars;
+        const piece = cleaned.length > remain ? cleaned.slice(0, remain) : cleaned;
+        if (!piece) return false;
+        corpus.push(piece);
+        totalChars += piece.length;
+        return true;
+    };
+
+    // 1. 从最新楼层向前抽样，保证命中时尽早短路
+    for (let i = totalFloors - 1; i >= 0 && sampledFloorIndices.size < maxRecentFloors && totalChars < maxTotalChars; i--) {
+        const msg = chatArr[i];
+        if (!msg) continue;
+        let added = false;
+        if (typeof msg.mes === 'string' && msg.mes) {
+            added = pushSegment(msg.mes, maxSegChars) || added;
+        }
+        if (includeReasoning && msg.extra && typeof msg.extra.reasoning === 'string' && msg.extra.reasoning) {
+            added = pushSegment(msg.extra.reasoning, Math.min(8000, maxSegChars)) || added;
+        }
+        if (added) sampledFloorIndices.add(i);
+    }
+
+    // 2. 补采第 0 楼开场白（防止长存档漏判封面/开场白专属美化正则）
+    let hasFloorZero = sampledFloorIndices.has(0);
+    if (!hasFloorZero && totalFloors > 0 && chatArr[0]) {
+        const msg0 = chatArr[0];
+        if (typeof msg0.mes === 'string' && msg0.mes) {
+            const cleaned0 = sanitizeAndClipSampleText(msg0.mes, maxSegChars);
+            if (cleaned0) {
+                corpus.push(cleaned0);
+                totalChars += cleaned0.length;
+                sampledFloorIndices.add(0);
+                hasFloorZero = true;
+            }
+        }
+    }
+
+    // 3. 抽样少量已渲染 DOM HTML（覆盖仅对渲染后 HTML 标签生效的 markdownOnly 正则）
+    if (includeDomHtml) {
+        const domMesTexts = Array.from(document.querySelectorAll('#chat .mes .mes_text'));
+        const pickedDom = domMesTexts.slice(-4).reverse();
+        const floor0Dom = document.querySelector('#chat .mes[mesid="0"] .mes_text');
+        if (floor0Dom && !pickedDom.includes(floor0Dom)) pickedDom.push(floor0Dom);
+        for (const el of pickedDom) {
+            if (totalChars >= maxTotalChars + 32000) break;
+            const html = el?.innerHTML;
+            if (html) {
+                const cleanedHtml = sanitizeAndClipSampleText(html, 9000);
+                if (cleanedHtml) {
+                    corpus.push(cleanedHtml);
+                    totalChars += cleanedHtml.length;
+                }
+            }
+        }
+    }
+
+    return {
+        corpus,
+        sampledFloors: sampledFloorIndices.size,
+        totalFloors,
+        totalChars,
+        hasFloorZero,
+    };
+}
+
 function parseStRegex(findRegexStr, ctx) {
     if (!findRegexStr || typeof findRegexStr !== 'string') return null;
     let raw = findRegexStr;
@@ -1278,6 +1406,24 @@ function parseStRegex(findRegexStr, ctx) {
             return new RegExp(match[1], flags);
         }
         return new RegExp(raw);
+    } catch (_) {
+        return null;
+    }
+}
+
+function parseStRegexExact(findRegexStr, ctx) {
+    if (!findRegexStr || typeof findRegexStr !== 'string') return null;
+    let raw = findRegexStr;
+    if (ctx && typeof ctx.substituteParams === 'function') {
+        try { raw = ctx.substituteParams(raw); } catch (_) {}
+    }
+    const match = raw.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+    try {
+        if (match) {
+            const flags = match[2].replace(/y/g, '');
+            return new RegExp(match[1], flags);
+        }
+        return new RegExp(raw, 'g');
     } catch (_) {
         return null;
     }
@@ -1323,10 +1469,11 @@ function collectScopedRegexScripts(ctx, cfg) {
     return list;
 }
 
-function collectMatchSpans(re, text, maxHits = 20) {
+function collectMatchSpans(re, text, maxHits = 15) {
     const spans = [];
     if (!re || !text) return spans;
     try {
+        if (!re.test(text)) return spans;
         const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
         const gRe = new RegExp(re.source, flags);
         let m;
@@ -1351,51 +1498,74 @@ function spansOverlap(aStart, aEnd, bStart, bEnd) {
     return minLen > 0 && (overlap / minLen) >= 0.4;
 }
 
-async function toggleRegexItemSmart(item, targetDisabled) {
-    if (!item || !item.id) return false;
-    const row = document.getElementById(item.id);
-    const toggle = row ? row.querySelector('.disable_regex') : null;
-    if (toggle) {
-        if (toggle.checked === targetDisabled) return false;
-        toggle.checked = targetDisabled;
-        toggle.dispatchEvent(new Event('input', { bubbles: true }));
-        toggle.dispatchEvent(new Event('change', { bubbles: true }));
-        return true;
+async function applyBatchRegexToggle(items, targetDisabled, triggerBtn = null) {
+    const ctx = getContextSafe();
+    if (!ctx || !Array.isArray(items) || items.length === 0) return new Set();
+
+    const prevBtnText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = '保存中…';
     }
 
-    const ctx = getContextSafe();
-    if (!ctx) return false;
-    const scopeKey = item.scopeKey || '';
+    const byScope = {
+        global: new Set(),
+        preset: new Set(),
+        scoped: new Set(),
+    };
+    const liveRefs = [];
+
+    for (const item of items) {
+        if (!item || !item.id) continue;
+        const sk = item.scopeKey || 'global';
+        if (byScope[sk]) byScope[sk].add(item.id);
+        else {
+            byScope.global.add(item.id);
+            byScope.preset.add(item.id);
+            byScope.scoped.add(item.id);
+        }
+        if (item.scriptRef && typeof item.scriptRef === 'object') {
+            liveRefs.push(item.scriptRef);
+        }
+    }
+
+    const changedIds = new Set();
 
     try {
-        if (scopeKey === 'global' || !scopeKey) {
-            const list = Array.isArray(ctx.extensionSettings?.regex) ? ctx.extensionSettings.regex : [];
-            const hit = list.find((s) => s && s.id === item.id);
-            if (hit && Boolean(hit.disabled) !== targetDisabled) {
-                hit.disabled = targetDisabled;
-                ctx.saveSettingsDebounced?.();
-                return true;
+        // 1. 全局正则：内存批量修改，随 saveSettingsDebounced 一次性保存
+        if (byScope.global.size > 0) {
+            const globalList = Array.isArray(ctx.extensionSettings?.regex) ? ctx.extensionSettings.regex : [];
+            for (const s of globalList) {
+                if (s && byScope.global.has(s.id) && Boolean(s.disabled) !== targetDisabled) {
+                    s.disabled = targetDisabled;
+                    changedIds.add(s.id);
+                }
             }
         }
-        if (scopeKey === 'preset' || !scopeKey) {
+
+        // 2. 预设正则：整组修改后仅调 1 次 writePresetExtensionField
+        if (byScope.preset.size > 0) {
             const pm = typeof ctx.getPresetManager === 'function' ? ctx.getPresetManager() : null;
             if (pm && typeof pm.readPresetExtensionField === 'function') {
                 const presetScripts = pm.readPresetExtensionField({ path: 'regex_scripts' });
                 if (Array.isArray(presetScripts)) {
-                    const hit = presetScripts.find((s) => s && s.id === item.id);
-                    if (hit && Boolean(hit.disabled) !== targetDisabled) {
-                        hit.disabled = targetDisabled;
-                        if (typeof pm.writePresetExtensionField === 'function') {
-                            await pm.writePresetExtensionField({ path: 'regex_scripts', value: presetScripts });
-                        } else {
-                            ctx.saveSettingsDebounced?.();
+                    let presetDirty = false;
+                    for (const s of presetScripts) {
+                        if (s && byScope.preset.has(s.id) && Boolean(s.disabled) !== targetDisabled) {
+                            s.disabled = targetDisabled;
+                            changedIds.add(s.id);
+                            presetDirty = true;
                         }
-                        return true;
+                    }
+                    if (presetDirty && typeof pm.writePresetExtensionField === 'function') {
+                        await pm.writePresetExtensionField({ path: 'regex_scripts', value: presetScripts });
                     }
                 }
             }
         }
-        if (scopeKey === 'scoped' || !scopeKey) {
+
+        // 3. 局部（角色卡）正则：整组修改后仅调 1 次 writeExtensionField
+        if (byScope.scoped.size > 0) {
             const chid = ctx.characterId;
             const charObj = (chid !== undefined && chid !== null && Array.isArray(ctx.characters))
                 ? ctx.characters[chid]
@@ -1403,175 +1573,99 @@ async function toggleRegexItemSmart(item, targetDisabled) {
             const scopedList = Array.isArray(charObj?.data?.extensions?.regex_scripts)
                 ? charObj.data.extensions.regex_scripts
                 : [];
-            const hit = scopedList.find((s) => s && s.id === item.id);
-            if (hit && Boolean(hit.disabled) !== targetDisabled) {
-                hit.disabled = targetDisabled;
-                if (typeof ctx.writeExtensionField === 'function') {
-                    await ctx.writeExtensionField(chid, 'regex_scripts', scopedList);
-                } else {
-                    ctx.saveSettingsDebounced?.();
+            let scopedDirty = false;
+            for (const s of scopedList) {
+                if (s && byScope.scoped.has(s.id) && Boolean(s.disabled) !== targetDisabled) {
+                    s.disabled = targetDisabled;
+                    changedIds.add(s.id);
+                    scopedDirty = true;
                 }
-                return true;
+            }
+            if (scopedDirty && typeof ctx.writeExtensionField === 'function') {
+                await ctx.writeExtensionField(chid, 'regex_scripts', scopedList);
             }
         }
-    } catch (_) {}
-    return false;
-}
 
-async function applyRegexToggle(selector, sourceList, targetDisabled, rerunFn) {
-    const picks = Array.from(document.querySelectorAll(selector));
-    if (picks.length === 0) {
-        if (window.toastr) window.toastr.info('请先勾选至少一条正则');
-        return;
-    }
+        // 同步本次采样持有的对象引用，并静默更新已渲染复选框（不派发 input/change 防重绘风暴）
+        for (const ref of liveRefs) {
+            if (ref && ref.id && changedIds.has(ref.id)) {
+                ref.disabled = targetDisabled;
+            }
+        }
+        for (const id of changedIds) {
+            const row = document.getElementById(id);
+            const cb = row ? row.querySelector('.disable_regex') : null;
+            if (cb) cb.checked = targetDisabled;
+        }
 
-    let changedCount = 0;
-    for (const cb of picks) {
-        const idx = parseInt(cb.dataset.idx, 10);
-        const item = sourceList[idx];
-        if (!item) continue;
-        const ok = await toggleRegexItemSmart(item, targetDisabled);
-        if (ok) changedCount++;
+        if (changedIds.size > 0) {
+            regexTouchedInSession = true;
+            ctx.saveSettingsDebounced?.();
+        }
+    } catch (err) {
+        console.warn('[轻舟-TT] applyBatchRegexToggle error:', err);
+        if (window.toastr) window.toastr.error('保存部分正则状态时出错');
+    } finally {
+        if (triggerBtn && triggerBtn.isConnected) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = prevBtnText;
+        }
     }
 
     if (window.toastr) {
         const actionText = targetDisabled ? '关闭' : '开启';
-        if (changedCount > 0) {
-            window.toastr.success(`已${actionText} ${changedCount} 条正则并保存`);
+        if (changedIds.size > 0) {
+            window.toastr.success(`已批量${actionText} ${changedIds.size} 条正则并保存`);
         } else {
-            window.toastr.info('所选条目状态未变化');
+            window.toastr.info('所选正则状态未变化');
         }
     }
-    if (typeof rerunFn === 'function') rerunFn();
+
+    return changedIds;
 }
 
-function runRegexAudit() {
-    const ctx = getContextSafe();
-    const cfg = getSettings();
-    const out = document.getElementById('tt_pb_regex_out');
-    if (!ctx || !out) return;
-
-    if (!Array.isArray(cfg.ignoredRegexIds)) cfg.ignoredRegexIds = [];
-    const ignoredSet = new Set(cfg.ignoredRegexIds);
-
-    if (!cfg.auditGlobalRegex && !cfg.auditPresetRegex && !cfg.auditScopedRegex) {
-        out.innerHTML = '<div class="tt-pb-hint">请先选择体检范围（全局 / 预设 / 局部）</div>';
-        return;
-    }
-
-    const chatArr = Array.isArray(ctx.chat) ? ctx.chat : [];
-    const corpus = [];
-    for (const msg of chatArr) {
-        if (!msg) continue;
-        if (typeof msg.mes === 'string' && msg.mes) corpus.push(msg.mes);
-        if (msg.extra && typeof msg.extra.reasoning === 'string' && msg.extra.reasoning) {
-            corpus.push(msg.extra.reasoning);
+function renderRegexProgress(out, label, done, total, taskId) {
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    out.innerHTML = `
+        <div class="tt-pb-inline-row">
+            <span class="tt-pb-hint">${escapeHtml(label)} <b>${done} / ${total}</b></span>
+            <button id="tt_pb_regex_cancel_task" type="button" class="tt-pb-mini-btn">取消</button>
+        </div>
+        <div class="tt-pb-meter"><div class="tt-pb-meter-fill" style="width:${pct}%"></div></div>
+    `;
+    document.getElementById('tt_pb_regex_cancel_task')?.addEventListener('click', () => {
+        if (regexTaskSeq === taskId) {
+            regexTaskSeq++;
+            out.innerHTML = '<div class="tt-pb-hint">已取消扫描</div>';
         }
-    }
-    document.querySelectorAll('#chat .mes_text').forEach((el) => {
-        if (el.innerHTML) corpus.push(el.innerHTML);
     });
+}
 
-    const allScripts = collectScopedRegexScripts(ctx, cfg);
-    const allEnabledScripts = collectScopedRegexScripts(ctx, {
-        auditGlobalRegex: true,
-        auditPresetRegex: true,
-        auditScopedRegex: true,
-    }).filter((item) => item.script && !item.script.disabled && !(item.script.promptOnly && !item.script.markdownOnly));
+function renderRegexAuditResult() {
+    const out = document.getElementById('tt_pb_regex_out');
+    if (!out || !lastAuditMeta) return;
+    const cfg = getSettings();
+    if (!Array.isArray(cfg.ignoredRegexIds)) cfg.ignoredRegexIds = [];
 
-    const enabledSpansByDoc = corpus.map(() => []);
-    for (const item of allEnabledScripts) {
-        const re = parseStRegex(item.script.findRegex, ctx);
-        if (!re) continue;
-        for (let i = 0; i < corpus.length; i++) {
-            const hits = collectMatchSpans(re, corpus[i], 15);
-            if (hits.length > 0) enabledSpansByDoc[i].push(...hits);
-        }
-    }
-
-    let enabledMatched = 0;
-    let promptOnlySkipped = 0;
-    let alternativeSkipped = 0;
-    let manualIgnoredSkipped = 0;
-    const unmatchedEnabled = [];
-    const matchedDisabled = [];
-
-    for (const item of allScripts) {
-        const s = item.script;
-        if (s.promptOnly && !s.markdownOnly) {
-            promptOnlySkipped++;
-            continue;
-        }
-        const re = parseStRegex(s.findRegex, ctx);
-
-        if (!s.disabled) {
-            let hit = false;
-            if (re) {
-                for (const text of corpus) {
-                    if (re.test(text)) { hit = true; break; }
-                }
-            }
-            if (hit) {
-                enabledMatched++;
-            } else {
-                unmatchedEnabled.push({
-                    id: s.id,
-                    name: s.scriptName || '(未命名)',
-                    scope: item.scope,
-                    scopeKey: item.scopeKey,
-                    pattern: s.findRegex || '(空或无效)',
-                });
-            }
-        } else {
-            if (!re) continue;
-            if (s.id && ignoredSet.has(s.id)) {
-                manualIgnoredSkipped++;
-                continue;
-            }
-            let anyHit = false;
-            let hasUncoveredHit = false;
-            for (let i = 0; i < corpus.length; i++) {
-                const hits = collectMatchSpans(re, corpus[i], 10);
-                if (hits.length === 0) continue;
-                anyHit = true;
-                const coveredSpans = enabledSpansByDoc[i];
-                for (const [hStart, hEnd] of hits) {
-                    const covered = coveredSpans.some(([cStart, cEnd]) => spansOverlap(hStart, hEnd, cStart, cEnd));
-                    if (!covered) { hasUncoveredHit = true; break; }
-                }
-                if (hasUncoveredHit) break;
-            }
-            if (anyHit) {
-                if (!hasUncoveredHit) {
-                    alternativeSkipped++;
-                } else {
-                    matchedDisabled.push({
-                        id: s.id,
-                        name: s.scriptName || '(未命名)',
-                        scope: item.scope,
-                        scopeKey: item.scopeKey,
-                        pattern: s.findRegex || '',
-                    });
-                }
-            }
-        }
-    }
-
-    lastAuditUnmatchedEnabled = unmatchedEnabled;
-    lastAuditMatchedDisabled = matchedDisabled;
-
-    if (allScripts.length === 0) {
-        out.innerHTML = '<div class="tt-pb-hint">所选范围内暂无正则脚本</div>';
-        return;
-    }
+    const m = lastAuditMeta;
+    const matchedDisabled = lastAuditMatchedDisabled;
+    const unmatchedEnabled = lastAuditUnmatchedEnabled;
 
     const skipNotes = [];
-    if (alternativeSkipped > 0) skipNotes.push(`跳过同类多选一 ${alternativeSkipped}`);
-    if (manualIgnoredSkipped > 0) skipNotes.push(`已忽略 ${manualIgnoredSkipped}`);
-    if (promptOnlySkipped > 0) skipNotes.push(`仅提示词 ${promptOnlySkipped}`);
+    if (m.alternativeSkipped > 0) skipNotes.push(`跳过同类多选一 ${m.alternativeSkipped}`);
+    if (m.manualIgnoredSkipped > 0) skipNotes.push(`已忽略 ${m.manualIgnoredSkipped}`);
+    if (m.promptOnlySkipped > 0) skipNotes.push(`仅提示词 ${m.promptOnlySkipped}`);
+    if (m.timedOutCount > 0) skipNotes.push(`超时熔断 ${m.timedOutCount}`);
+
+    const sampleKb = Math.max(1, Math.round(m.totalChars / 1024));
+    const sampleDesc = m.totalFloors > 0
+        ? `样本 <b>${m.sampledFloors}/${m.totalFloors}</b> 楼（${sampleKb} KB${m.hasFloorZero ? ' · 含首楼' : ''}）`
+        : '当前无聊天样本';
+    const canDeepScan = !m.isDeep && m.totalFloors > m.sampledFloors;
 
     const parts = [
-        `<div>扫描 <b>${allScripts.length}</b> 条 · 已开命中 <b>${enabledMatched}</b>${skipNotes.length ? ` <span class="tt-pb-hint">（${skipNotes.join(' · ')}）</span>` : ''}</div>`,
+        `<div class="tt-pb-inline-row"><span>${sampleDesc}</span>${canDeepScan ? '<button id="tt_pb_regex_deep_scan" type="button" class="tt-pb-mini-btn">深度重扫</button>' : ''}</div>`,
+        `<div>共 <b>${m.totalScripts}</b> 条 · 已开命中 <b>${m.enabledMatched}</b>${skipNotes.length ? ` <span class="tt-pb-hint">（${skipNotes.join(' · ')}）</span>` : ''}</div>`,
     ];
 
     if (matchedDisabled.length > 0) {
@@ -1582,7 +1676,7 @@ function runRegexAudit() {
                     <div class="tt-pb-item-title"><b>[${escapeHtml(u.scope)}]</b> ${escapeHtml(u.name)}</div>
                     <div class="tt-pb-item-sub">${escapeHtml(u.pattern)}</div>
                 </div>
-                <button type="button" class="tt-pb-mini-btn tt-pb-regex-ignore-btn" data-id="${escapeHtml(u.id || '')}">忽略</button>
+                <button type="button" class="tt-pb-mini-btn tt-pb-regex-ignore-btn" data-idx="${idx}" data-id="${escapeHtml(u.id || '')}">忽略</button>
             </div>
         `).join('');
         parts.push(`
@@ -1597,9 +1691,9 @@ function runRegexAudit() {
     if (unmatchedEnabled.length > 0) {
         const disableHtml = unmatchedEnabled.map((u, idx) => `
             <label class="tt-pb-list-item">
-                <input type="checkbox" class="tt-pb-regex-disable-pick" data-idx="${idx}" checked />
+                <input type="checkbox" class="tt-pb-regex-disable-pick" data-idx="${idx}" ${u.timedOut ? '' : 'checked'} />
                 <div class="tt-pb-item-meta">
-                    <div class="tt-pb-item-title"><b>[${escapeHtml(u.scope)}]</b> ${escapeHtml(u.name)}</div>
+                    <div class="tt-pb-item-title"><b>[${escapeHtml(u.scope)}]</b> ${escapeHtml(u.name)}${u.timedOut ? ' <span class="tt-pb-hint">· ⏱ 耗时过高/疑似回溯</span>' : ''}</div>
                     <div class="tt-pb-item-sub">${escapeHtml(u.pattern)}</div>
                 </div>
             </label>
@@ -1613,25 +1707,42 @@ function runRegexAudit() {
         parts.push('<div class="tt-pb-hint">当前没有闲置未命中的已开正则</div>');
     }
 
+    const footerBtns = [];
+    if (regexTouchedInSession) {
+        footerBtns.push('<button id="tt_pb_regex_rerender_chat" type="button" class="tt-pb-btn">刷新聊天渲染</button>');
+    }
     if (cfg.ignoredRegexIds.length > 0) {
-        parts.push(`<button id="tt_pb_regex_reset_ignore" type="button" class="tt-pb-btn">清空忽略（${cfg.ignoredRegexIds.length}）</button>`);
+        footerBtns.push(`<button id="tt_pb_regex_reset_ignore" type="button" class="tt-pb-btn">清空忽略（${cfg.ignoredRegexIds.length}）</button>`);
+    }
+    if (footerBtns.length === 1) {
+        parts.push(footerBtns[0]);
+    } else if (footerBtns.length > 1) {
+        parts.push(`<div class="tt-pb-btn-row">${footerBtns.join('')}</div>`);
     }
 
     out.innerHTML = parts.join('');
+
+    document.getElementById('tt_pb_regex_deep_scan')?.addEventListener('click', () => {
+        void runRegexAudit({ deep: true });
+    });
 
     out.querySelectorAll('.tt-pb-regex-ignore-btn').forEach((btn) => {
         btn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
             const id = btn.dataset.id;
-            if (!id) return;
+            const idx = parseInt(btn.dataset.idx, 10);
             const c = getSettings();
             if (!Array.isArray(c.ignoredRegexIds)) c.ignoredRegexIds = [];
-            if (!c.ignoredRegexIds.includes(id)) {
+            if (id && !c.ignoredRegexIds.includes(id)) {
                 c.ignoredRegexIds.push(id);
                 saveSettings();
             }
-            runRegexAudit();
+            if (!Number.isNaN(idx) && lastAuditMatchedDisabled[idx]) {
+                lastAuditMatchedDisabled.splice(idx, 1);
+                if (lastAuditMeta) lastAuditMeta.manualIgnoredSkipped++;
+            }
+            renderRegexAuditResult();
         });
     });
 
@@ -1639,54 +1750,358 @@ function runRegexAudit() {
         const c = getSettings();
         c.ignoredRegexIds = [];
         saveSettings();
-        runRegexAudit();
+        void runRegexAudit({ deep: Boolean(lastAuditMeta?.isDeep) });
     });
-    document.getElementById('tt_pb_regex_enable_picked')?.addEventListener('click', () => {
-        applyRegexToggle('.tt-pb-regex-enable-pick:checked', lastAuditMatchedDisabled, false, runRegexAudit);
-    });
-    document.getElementById('tt_pb_regex_disable_picked')?.addEventListener('click', () => {
-        applyRegexToggle('.tt-pb-regex-disable-pick:checked', lastAuditUnmatchedEnabled, true, runRegexAudit);
-    });
-}
 
-function parseStRegexExact(findRegexStr, ctx) {
-    if (!findRegexStr || typeof findRegexStr !== 'string') return null;
-    let raw = findRegexStr;
-    if (ctx && typeof ctx.substituteParams === 'function') {
-        try { raw = ctx.substituteParams(raw); } catch (_) {}
-    }
-    const match = raw.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
-    try {
-        if (match) {
-            const flags = match[2].replace(/y/g, '');
-            return new RegExp(match[1], flags);
+    document.getElementById('tt_pb_regex_rerender_chat')?.addEventListener('click', async () => {
+        const ctxNow = getContextSafe();
+        if (typeof ctxNow?.reloadCurrentChat === 'function') {
+            regexTouchedInSession = false;
+            await ctxNow.reloadCurrentChat();
+            renderRegexAuditResult();
         }
-        return new RegExp(raw, 'g');
-    } catch (_) {
-        return null;
-    }
+    });
+
+    document.getElementById('tt_pb_regex_enable_picked')?.addEventListener('click', async (e) => {
+        const picks = Array.from(out.querySelectorAll('.tt-pb-regex-enable-pick:checked'))
+            .map((cb) => lastAuditMatchedDisabled[parseInt(cb.dataset.idx, 10)])
+            .filter(Boolean);
+        if (!picks.length) {
+            if (window.toastr) window.toastr.info('请先勾选至少一条正则');
+            return;
+        }
+        const changed = await applyBatchRegexToggle(picks, false, e.currentTarget);
+        if (changed.size > 0) {
+            lastAuditMatchedDisabled = lastAuditMatchedDisabled.filter((item) => !changed.has(item.id));
+            if (lastAuditMeta) lastAuditMeta.enabledMatched += changed.size;
+            renderRegexAuditResult();
+        }
+    });
+
+    document.getElementById('tt_pb_regex_disable_picked')?.addEventListener('click', async (e) => {
+        const picks = Array.from(out.querySelectorAll('.tt-pb-regex-disable-pick:checked'))
+            .map((cb) => lastAuditUnmatchedEnabled[parseInt(cb.dataset.idx, 10)])
+            .filter(Boolean);
+        if (!picks.length) {
+            if (window.toastr) window.toastr.info('请先勾选至少一条正则');
+            return;
+        }
+        const changed = await applyBatchRegexToggle(picks, true, e.currentTarget);
+        if (changed.size > 0) {
+            lastAuditUnmatchedEnabled = lastAuditUnmatchedEnabled.filter((item) => !changed.has(item.id));
+            renderRegexAuditResult();
+        }
+    });
 }
 
-function runRegexBenchmark() {
+async function runRegexAudit(options = null) {
+    const isDeep = Boolean(options && typeof options === 'object' && options.deep === true);
     const ctx = getContextSafe();
     const cfg = getSettings();
     const out = document.getElementById('tt_pb_regex_out');
     if (!ctx || !out) return;
+
+    const taskId = ++regexTaskSeq;
+
+    if (!Array.isArray(cfg.ignoredRegexIds)) cfg.ignoredRegexIds = [];
+    const ignoredSet = new Set(cfg.ignoredRegexIds);
+
+    if (!cfg.auditGlobalRegex && !cfg.auditPresetRegex && !cfg.auditScopedRegex) {
+        out.innerHTML = '<div class="tt-pb-hint">请先选择体检范围（全局 / 预设 / 局部）</div>';
+        return;
+    }
+
+    const allScripts = collectScopedRegexScripts(ctx, cfg);
+    if (allScripts.length === 0) {
+        out.innerHTML = '<div class="tt-pb-hint">所选范围内暂无正则脚本</div>';
+        return;
+    }
+
+    const sampleInfo = buildRegexSampleCorpus(ctx, {
+        maxRecentFloors: isDeep ? 200 : 50,
+        maxTotalChars: isDeep ? 360000 : 150000,
+        maxSegChars: 12000,
+        includeDomHtml: true,
+        includeReasoning: true,
+    });
+    const { corpus } = sampleInfo;
+
+    const perRegexBudgetMs = isDeep ? 65 : 45;
+    const compiledEnabled = collectScopedRegexScripts(ctx, {
+        auditGlobalRegex: true,
+        auditPresetRegex: true,
+        auditScopedRegex: true,
+    })
+        .filter((item) => item.script && !item.script.disabled && !(item.script.promptOnly && !item.script.markdownOnly))
+        .map((item) => ({ re: parseStRegex(item.script.findRegex, ctx), spentMs: 0 }))
+        .filter((x) => Boolean(x.re));
+
+    // 按需懒加载单文档已开启正则覆盖区间：仅当关闭正则在该楼命中时才计算一次
+    const docEnabledSpansCache = new Array(corpus.length).fill(null);
+    let sliceStart = performance.now();
+
+    const maybeYield = async (doneCount) => {
+        if (performance.now() - sliceStart >= REGEX_SLICE_BUDGET_MS) {
+            renderRegexProgress(out, isDeep ? '正在深度体检' : '正在双向体检', doneCount, allScripts.length, taskId);
+            await yieldToMainThread();
+            sliceStart = performance.now();
+        }
+    };
+
+    const getEnabledSpansForDoc = async (docIdx, doneCount) => {
+        if (docEnabledSpansCache[docIdx] !== null) return docEnabledSpansCache[docIdx];
+        const spans = [];
+        const text = corpus[docIdx];
+        for (let k = 0; k < compiledEnabled.length; k++) {
+            const entry = compiledEnabled[k];
+            if (entry.spentMs >= 35) continue;
+            const t0 = performance.now();
+            const hits = collectMatchSpans(entry.re, text, 15);
+            entry.spentMs += (performance.now() - t0);
+            if (hits.length > 0) spans.push(...hits);
+            await maybeYield(doneCount);
+            if (regexTaskSeq !== taskId) return spans;
+        }
+        docEnabledSpansCache[docIdx] = spans;
+        return spans;
+    };
+
+    renderRegexProgress(out, isDeep ? '正在深度体检' : '正在双向体检', 0, allScripts.length, taskId);
+    await yieldToMainThread();
+    if (regexTaskSeq !== taskId) return;
+    sliceStart = performance.now();
+
+    let enabledMatched = 0;
+    let promptOnlySkipped = 0;
+    let alternativeSkipped = 0;
+    let manualIgnoredSkipped = 0;
+    let timedOutCount = 0;
+    const unmatchedEnabled = [];
+    const matchedDisabled = [];
+
+    for (let idx = 0; idx < allScripts.length; idx++) {
+        if (regexTaskSeq !== taskId) return;
+        const item = allScripts[idx];
+        const s = item.script;
+
+        if (s.promptOnly && !s.markdownOnly) {
+            promptOnlySkipped++;
+            continue;
+        }
+
+        const re = parseStRegex(s.findRegex, ctx);
+
+        if (!s.disabled) {
+            let hit = false;
+            let timedOut = false;
+            let elapsed = 0;
+
+            if (re) {
+                for (let i = 0; i < corpus.length; i++) {
+                    const t0 = performance.now();
+                    let matched = false;
+                    try { matched = re.test(corpus[i]); } catch (_) {}
+                    elapsed += (performance.now() - t0);
+                    if (matched) {
+                        hit = true;
+                        break;
+                    }
+                    if (elapsed >= perRegexBudgetMs) {
+                        timedOut = true;
+                        timedOutCount++;
+                        break;
+                    }
+                    await maybeYield(idx + 1);
+                    if (regexTaskSeq !== taskId) return;
+                }
+            }
+
+            if (hit) {
+                enabledMatched++;
+            } else {
+                unmatchedEnabled.push({
+                    id: s.id,
+                    name: s.scriptName || '(未命名)',
+                    scope: item.scope,
+                    scopeKey: item.scopeKey,
+                    pattern: s.findRegex || '(空或无效)',
+                    timedOut,
+                    scriptRef: s,
+                });
+            }
+        } else {
+            if (!re) continue;
+            if (s.id && ignoredSet.has(s.id)) {
+                manualIgnoredSkipped++;
+                continue;
+            }
+
+            let anyHit = false;
+            let hasUncoveredHit = false;
+            let elapsed = 0;
+
+            for (let i = 0; i < corpus.length; i++) {
+                const t0 = performance.now();
+                const hits = collectMatchSpans(re, corpus[i], 10);
+                elapsed += (performance.now() - t0);
+
+                if (hits.length > 0) {
+                    anyHit = true;
+                    const coveredSpans = await getEnabledSpansForDoc(i, idx + 1);
+                    if (regexTaskSeq !== taskId) return;
+                    for (const [hStart, hEnd] of hits) {
+                        const covered = coveredSpans.some(([cStart, cEnd]) => spansOverlap(hStart, hEnd, cStart, cEnd));
+                        if (!covered) {
+                            hasUncoveredHit = true;
+                            break;
+                        }
+                    }
+                    if (hasUncoveredHit) break;
+                }
+
+                if (elapsed >= perRegexBudgetMs) {
+                    timedOutCount++;
+                    break;
+                }
+                await maybeYield(idx + 1);
+                if (regexTaskSeq !== taskId) return;
+            }
+
+            if (anyHit) {
+                if (!hasUncoveredHit) {
+                    alternativeSkipped++;
+                } else {
+                    matchedDisabled.push({
+                        id: s.id,
+                        name: s.scriptName || '(未命名)',
+                        scope: item.scope,
+                        scopeKey: item.scopeKey,
+                        pattern: s.findRegex || '',
+                        scriptRef: s,
+                    });
+                }
+            }
+        }
+
+        await maybeYield(idx + 1);
+    }
+
+    if (regexTaskSeq !== taskId) return;
+
+    lastAuditUnmatchedEnabled = unmatchedEnabled;
+    lastAuditMatchedDisabled = matchedDisabled;
+    lastAuditMeta = {
+        isDeep,
+        totalScripts: allScripts.length,
+        enabledMatched,
+        promptOnlySkipped,
+        alternativeSkipped,
+        manualIgnoredSkipped,
+        timedOutCount,
+        sampledFloors: sampleInfo.sampledFloors,
+        totalFloors: sampleInfo.totalFloors,
+        totalChars: sampleInfo.totalChars,
+        hasFloorZero: sampleInfo.hasFloorZero,
+    };
+
+    renderRegexAuditResult();
+}
+
+function renderRegexBenchmarkResult() {
+    const out = document.getElementById('tt_pb_regex_out');
+    if (!out || !lastBenchState) return;
+
+    const { topSlow, sampleCount, enabledCount, grandTotalMs } = lastBenchState;
+    const maxMs = Math.max(1, topSlow[0]?.ms || 1);
+
+    const rowsHtml = topSlow.length > 0
+        ? topSlow.map((r, idx) => {
+            const msText = r.aborted ? `>${r.ms.toFixed(1)}ms` : `${r.ms.toFixed(2)}ms`;
+            const pct = Math.min(100, Math.max(4, Math.round((r.ms / maxMs) * 100)));
+            const cls = (r.aborted || r.ms >= 15) ? 'high' : (r.ms >= 3 ? 'warn' : '');
+            const tagText = r.promptOnly ? ' · 仅提示词' : '';
+            return `
+                <label class="tt-pb-list-item col">
+                    <div class="tt-pb-inline-row">
+                        <span class="tt-pb-item-title"><input type="checkbox" class="tt-pb-bench-disable-pick" data-idx="${idx}" style="margin-right:6px;vertical-align:middle;" /><b>[${escapeHtml(r.scope)}]</b> ${escapeHtml(r.name)}</span>
+                        <span class="tt-pb-hint"><b>${msText}</b></span>
+                    </div>
+                    <div class="tt-pb-meter"><div class="tt-pb-meter-fill ${cls}" style="width:${pct}%"></div></div>
+                    <div class="tt-pb-item-sub">命中 ${r.hitFloors}/${sampleCount} 楼${tagText} · ${escapeHtml(r.pattern)}</div>
+                </label>
+            `;
+        }).join('')
+        : '<div class="tt-pb-hint">列表中的慢正则已全部关闭</div>';
+
+    const actionBtns = [];
+    if (topSlow.length > 0) {
+        actionBtns.push('<button id="tt_pb_bench_disable_picked" type="button" class="tt-pb-btn">关闭所选慢正则</button>');
+    }
+    if (regexTouchedInSession) {
+        actionBtns.push('<button id="tt_pb_bench_rerender_chat" type="button" class="tt-pb-btn">刷新聊天渲染</button>');
+    }
+
+    out.innerHTML = [
+        `<div>样本 <b>${sampleCount}</b> 楼 · 已开 <b>${enabledCount}</b> 条 · 总耗时 <b>${grandTotalMs.toFixed(2)} ms</b></div>`,
+        `<div class="tt-pb-scroll-list">${rowsHtml}</div>`,
+        actionBtns.length > 1 ? `<div class="tt-pb-btn-row">${actionBtns.join('')}</div>` : (actionBtns[0] || ''),
+    ].join('');
+
+    document.getElementById('tt_pb_bench_rerender_chat')?.addEventListener('click', async () => {
+        const ctxNow = getContextSafe();
+        if (typeof ctxNow?.reloadCurrentChat === 'function') {
+            regexTouchedInSession = false;
+            await ctxNow.reloadCurrentChat();
+            renderRegexBenchmarkResult();
+        }
+    });
+
+    document.getElementById('tt_pb_bench_disable_picked')?.addEventListener('click', async (e) => {
+        const picks = Array.from(out.querySelectorAll('.tt-pb-bench-disable-pick:checked'))
+            .map((cb) => lastBenchState.topSlow[parseInt(cb.dataset.idx, 10)])
+            .filter(Boolean);
+        if (!picks.length) {
+            if (window.toastr) window.toastr.info('请先勾选至少一条慢正则');
+            return;
+        }
+        const changed = await applyBatchRegexToggle(picks, true, e.currentTarget);
+        if (changed.size > 0 && lastBenchState) {
+            let removedMs = 0;
+            lastBenchState.topSlow = lastBenchState.topSlow.filter((item) => {
+                if (changed.has(item.id)) {
+                    removedMs += item.ms;
+                    return false;
+                }
+                return true;
+            });
+            lastBenchState.enabledCount = Math.max(0, lastBenchState.enabledCount - changed.size);
+            lastBenchState.grandTotalMs = Math.max(0, lastBenchState.grandTotalMs - removedMs);
+            renderRegexBenchmarkResult();
+        }
+    });
+}
+
+async function runRegexBenchmark() {
+    const ctx = getContextSafe();
+    const cfg = getSettings();
+    const out = document.getElementById('tt_pb_regex_out');
+    if (!ctx || !out) return;
+
+    const taskId = ++regexTaskSeq;
 
     if (!cfg.auditGlobalRegex && !cfg.auditPresetRegex && !cfg.auditScopedRegex) {
         out.innerHTML = '<div class="tt-pb-hint">请先选择测速范围（全局 / 预设 / 局部）</div>';
         return;
     }
 
-    const chatArr = Array.isArray(ctx.chat) ? ctx.chat : [];
-    const sampleTexts = [];
-    let totalChars = 0;
-    for (let i = chatArr.length - 1; i >= 0 && sampleTexts.length < 40 && totalChars < 100000; i--) {
-        const msg = chatArr[i];
-        if (!msg || typeof msg.mes !== 'string' || !msg.mes) continue;
-        sampleTexts.push(msg.mes);
-        totalChars += msg.mes.length;
-    }
+    const sampleInfo = buildRegexSampleCorpus(ctx, {
+        maxRecentFloors: 40,
+        maxTotalChars: 100000,
+        maxSegChars: 12000,
+        includeDomHtml: false,
+        includeReasoning: false,
+    });
+    const sampleTexts = sampleInfo.corpus;
 
     if (sampleTexts.length === 0) {
         out.innerHTML = '<div class="tt-pb-hint">请先进入一个聊天后再测速</div>';
@@ -1699,10 +2114,17 @@ function runRegexBenchmark() {
         return;
     }
 
+    renderRegexProgress(out, '正在测速', 0, enabledScripts.length, taskId);
+    await yieldToMainThread();
+    if (regexTaskSeq !== taskId) return;
+
+    let sliceStart = performance.now();
     const results = [];
     let grandTotalMs = 0;
 
-    for (const item of enabledScripts) {
+    for (let idx = 0; idx < enabledScripts.length; idx++) {
+        if (regexTaskSeq !== taskId) return;
+        const item = enabledScripts[idx];
         const s = item.script;
         const re = parseStRegexExact(s.findRegex, ctx);
         if (!re) continue;
@@ -1738,39 +2160,27 @@ function runRegexBenchmark() {
             hitFloors,
             aborted,
             promptOnly: Boolean(s.promptOnly && !s.markdownOnly),
+            scriptRef: s,
         });
+
+        if (performance.now() - sliceStart >= REGEX_SLICE_BUDGET_MS) {
+            renderRegexProgress(out, '正在测速', idx + 1, enabledScripts.length, taskId);
+            await yieldToMainThread();
+            sliceStart = performance.now();
+        }
     }
 
+    if (regexTaskSeq !== taskId) return;
+
     results.sort((a, b) => b.ms - a.ms);
-    const topSlow = results.slice(0, 15);
-    const maxMs = Math.max(1, topSlow[0]?.ms || 1);
+    lastBenchState = {
+        topSlow: results.slice(0, 15),
+        sampleCount: sampleTexts.length,
+        enabledCount: enabledScripts.length,
+        grandTotalMs,
+    };
 
-    const rowsHtml = topSlow.map((r, idx) => {
-        const msText = r.aborted ? `>${r.ms.toFixed(1)}ms` : `${r.ms.toFixed(2)}ms`;
-        const pct = Math.min(100, Math.max(4, Math.round((r.ms / maxMs) * 100)));
-        const cls = (r.aborted || r.ms >= 15) ? 'high' : (r.ms >= 3 ? 'warn' : '');
-        const tagText = r.promptOnly ? ' · 仅提示词' : '';
-        return `
-            <label class="tt-pb-list-item col">
-                <div class="tt-pb-inline-row">
-                    <span class="tt-pb-item-title"><input type="checkbox" class="tt-pb-bench-disable-pick" data-idx="${idx}" style="margin-right:6px;vertical-align:middle;" /><b>[${escapeHtml(r.scope)}]</b> ${escapeHtml(r.name)}</span>
-                    <span class="tt-pb-hint"><b>${msText}</b></span>
-                </div>
-                <div class="tt-pb-meter"><div class="tt-pb-meter-fill ${cls}" style="width:${pct}%"></div></div>
-                <div class="tt-pb-item-sub">命中 ${r.hitFloors}/${sampleTexts.length} 楼${tagText} · ${escapeHtml(r.pattern)}</div>
-            </label>
-        `;
-    }).join('');
-
-    out.innerHTML = [
-        `<div>样本 <b>${sampleTexts.length}</b> 楼 · 已开 <b>${enabledScripts.length}</b> 条 · 总耗时 <b>${grandTotalMs.toFixed(2)} ms</b></div>`,
-        `<div class="tt-pb-scroll-list">${rowsHtml}</div>`,
-        `<button id="tt_pb_bench_disable_picked" type="button" class="tt-pb-btn">关闭所选慢正则</button>`,
-    ].join('');
-
-    document.getElementById('tt_pb_bench_disable_picked')?.addEventListener('click', () => {
-        applyRegexToggle('.tt-pb-bench-disable-pick:checked', topSlow, true, runRegexBenchmark);
-    });
+    renderRegexBenchmarkResult();
 }
 
 // ----------------------------------------------------------------------------
@@ -3759,13 +4169,14 @@ function buildSettingsPanel() {
     bindChip('tt_pb_audit_preset', 'auditPresetRegex');
     bindChip('tt_pb_audit_scoped', 'auditScopedRegex');
 
-    document.getElementById('tt_pb_btn_regex_audit')?.addEventListener('click', runRegexAudit);
-    document.getElementById('tt_pb_btn_regex_bench')?.addEventListener('click', runRegexBenchmark);
+    document.getElementById('tt_pb_btn_regex_audit')?.addEventListener('click', () => { void runRegexAudit({ deep: false }); });
+    document.getElementById('tt_pb_btn_regex_bench')?.addEventListener('click', () => { void runRegexBenchmark(); });
     document.getElementById('tt_pb_btn_rescan')?.addEventListener('click', () => {
         removeRecollapseBars(document.getElementById('chat') || document);
         document.querySelectorAll('#chat [data-tt-pb-expanded]').forEach((el) => {
             delete el.dataset.ttPbExpanded;
         });
+        resetScannedFloorCache();
         scanOldMessages();
         updateHeroSummaryStrip();
     });
@@ -3857,6 +4268,9 @@ async function init() {
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, () => {
                 clearChatDirty();
+                resetScannedFloorCache();
+                regexTaskSeq++;
+                regexTouchedInSession = false;
                 pruneDetachedManualAnims();
                 pruneDetachedComposers();
                 removeStreamDraftBar();
@@ -3867,6 +4281,9 @@ async function init() {
         if (event_types.CHAT_LOADED) {
             eventSource.on(event_types.CHAT_LOADED, () => {
                 clearChatDirty();
+                resetScannedFloorCache();
+                regexTaskSeq++;
+                regexTouchedInSession = false;
                 pruneDetachedManualAnims();
                 draftBaiBaiDeferCount = 0;
                 scheduleDraftRecoveryCheck(500);
