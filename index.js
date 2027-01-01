@@ -1,6 +1,6 @@
 const MODULE_NAME = 'tt_perf_booster';
 const PANEL_ID = 'tt_pb_settings_panel';
-const VERSION = '2.4.3';
+const VERSION = '2.4.4';
 
 const DEFAULT_SETTINGS = {
     enabled: true,

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   轻舟 · TT 性能助手 (Qingzhou TT) v2.4.3 - TauriTavern (iOS / Android / Desktop)
+   轻舟 · TT 性能助手 (Qingzhou TT) v2.4.4 - TauriTavern (iOS / Android / Desktop)
    零毛玻璃滤镜 · 零后台定时轮询 · 零主题字号侵入 · 纯透明楼内融合
    ========================================================================== */
 
@@ -32,11 +32,14 @@ body.tt-pb-closed-drawer-iso #rm_ch_create_block.closedDrawer:not(.openDrawer) {
 }
 
 
-/* 0.4 巨型画布/框架视口限高（防单块超大渲染撑爆移动端显存） */
+/* 0.4 巨型画布与视频限高 + 框架防横向溢出（不截断状态栏 iframe 高度，随聊天自然滚动） */
 body.tt-pb-media-clamp #chat .mes_text :is(iframe, canvas, video) {
     max-width: 100% !important;
-    max-height: 100dvh;
     box-sizing: border-box;
+}
+
+body.tt-pb-media-clamp #chat .mes_text :is(canvas, video) {
+    max-height: 100dvh;
 }
 
 
